@@ -903,6 +903,7 @@ namespace MHelper
             };
 
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            RegisterSleepNotice();
             OledCare.Shared.Update(_settings);
 
             RyzenSnapshotSettings snap = _settings.GetSnapshot();
@@ -981,6 +982,21 @@ namespace MHelper
             return text.Length > 63 ? text.Substring(0, 63) : text;
         }
 
+        /// <summary>Sends the auto-applied CPU limits and the custom fan curve again (after a wake-up, or a mode switch that reset them).</summary>
+        private void ScheduleAutoApplies(int delayMs)
+        {
+            RyzenSnapshotSettings snap = _settings.GetSnapshot();
+            UiCategorySettings cats = _settings.GetCategories();
+            if (snap.AutoApplyOnStartup && cats.ShowRyzenTuning && _smu != null && _smu.IsCpuSupported)
+                ScheduleAutoApplyRyzen(delayMs);
+            IntelSnapshotSettings intelSnap = _settings.GetIntelSnapshot();
+            if (intelSnap.AutoApplyOnStartup && cats.ShowRyzenTuning && _intel != null && _intel.IsCpuSupported)
+                ScheduleAutoApplyIntel(delayMs);
+            CustomFanSettings fanSnap = _settings.GetCustomFanSettings();
+            if (fanSnap.Enabled && cats.ShowCustomFanCurves && _acpi != null && _acpi.CanWrite)
+                ScheduleAutoApplyCustomFan(delayMs);
+        }
+
         private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
         {
             if (e.Mode == PowerModes.StatusChange)
@@ -988,35 +1004,8 @@ namespace MHelper
                 try { BeginInvoke((Action)(() => CheckPowerSource(false))); } catch { }
                 return;
             }
-            if (e.Mode == PowerModes.Suspend)
-            {
-                // The firmware puts its own limits back across sleep; auto-apply on resume starts a new watch if wanted.
-                if (_smu != null) _smu.StopLimitWatch("stopped: sleep");
-                return;
-            }
-            if (e.Mode == PowerModes.Resume)
-            {
-                try { BeginInvoke((Action)OnResumeGame); } catch { }
-                RyzenSnapshotSettings snap = _settings.GetSnapshot();
-                UiCategorySettings cats = _settings.GetCategories();
-                if (snap.AutoApplyOnStartup && cats.ShowRyzenTuning && _smu != null && _smu.IsCpuSupported)
-                {
-                    ScheduleAutoApplyRyzen(2500);
-                }
-                IntelSnapshotSettings intelSnap = _settings.GetIntelSnapshot();
-                if (intelSnap.AutoApplyOnStartup && cats.ShowRyzenTuning && _intel != null && _intel.IsCpuSupported)
-                {
-                    ScheduleAutoApplyIntel(2500);
-                }
-                CustomFanSettings fanSnap = _settings.GetCustomFanSettings();
-                if (fanSnap.Enabled && cats.ShowCustomFanCurves && _acpi != null && _acpi.CanWrite)
-                {
-                    ScheduleAutoApplyCustomFan(2500);
-                }
-                ScheduleReapplyFnWinSwap(2500);
-                ScheduleReapplyKeyboardRgb(2500);
-                ApplyGpuTuningAsync(2500);   // skipped while the GPU sleeps or GPU Curve Lab owns the clocks
-            }
+            if (e.Mode == PowerModes.Suspend) OnGoingToSleep();
+            else if (e.Mode == PowerModes.Resume) OnWokeUp();
         }
 
         /// <summary>Puts the user's Fn/Win choice back after a boot or sleep. Nothing is written until they have used the switch.</summary>
@@ -1222,6 +1211,7 @@ namespace MHelper
             {
                 _cleanedUp = true;
                 SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+                UnregisterSleepNotice();
                 OledCare.Shared.Dispose();   // windows go back before we leave
                 DisposePowerFeatures();
                 if (_activateWaitReg != null) _activateWaitReg.Unregister(null);
@@ -2720,6 +2710,7 @@ namespace MHelper
                     else next = ShiftMode.Balanced;
                     if (_smu != null) _smu.StopLimitWatch("stopped: performance mode changed by hotkey");
                     bool ok = _acpi.SetShiftMode(next);
+                    if (ok && GameHoldsSettings) _gameShiftPick = next;
                     SetStatus(ok ? L.F("Performance mode set to {0}.", ShiftModeName(next)) : L.T("Failed to set performance mode."), !ok);
                     if (ok)
                         ShowOsd(osd, L.F("Performance: {0}", ShiftModeName(next)), next == ShiftMode.Eco ? AccentGreen : (next == ShiftMode.Extreme ? AccentRed : AccentBlue));
@@ -2850,6 +2841,7 @@ namespace MHelper
             if (_acpi == null || !_acpi.CanWrite) return;
             if (_smu != null) _smu.StopLimitWatch("stopped: performance mode changed in M-Helper");
             bool ok = _acpi.SetShiftMode(mode);
+            if (ok && GameHoldsSettings) _gameShiftPick = mode;
             SetStatus(ok ? L.F("Performance mode set to {0}.", ShiftModeName(mode)) : L.T("Failed to set performance mode."), !ok);
             RefreshHardwareStateAsync(false);
         }

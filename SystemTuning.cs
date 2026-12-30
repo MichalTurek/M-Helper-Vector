@@ -252,6 +252,14 @@ namespace MHelper.Hardware
             get { lock (_gate) return _crashGuardTriggered; }
         }
 
+        private const string KeyCpuTuneHeld = "Cpu.TuneHeld";
+
+        /// <summary>
+        /// The PC crashed right after CPU tuning: nothing sends it by itself any more (auto-apply, a mode change with
+        /// per-mode settings, Game mode) until the user presses Apply in Fans + Power. Kept across restarts.
+        /// </summary>
+        public bool CpuTuneHeld { get { return GetExtraBool(KeyCpuTuneHeld, false); } }
+
         public RyzenSnapshotSettings GetSnapshot()
         {
             lock (_gate)
@@ -282,6 +290,7 @@ namespace MHelper.Hardware
                 _ryzenTempEnabled = tempEn;
                 _ryzenTempLimitC = temp;
                 if (_ryzenAutoApplyOnStartup) _crashGuardTriggered = false;
+                _extra.Remove(KeyCpuTuneHeld);
             }
         }
 
@@ -319,6 +328,7 @@ namespace MHelper.Hardware
                 _intelTempEnabled = tempEn;
                 _intelTempLimitC = Math.Max(IntelMsrController.MinTempC, Math.Min(IntelMsrController.MaxTempC, temp));
                 if (_intelAutoApplyOnStartup) _intelCrashGuardTriggered = false;
+                _extra.Remove(KeyCpuTuneHeld);
             }
         }
 
@@ -1046,6 +1056,7 @@ namespace MHelper.Hardware
                     s._crashGuardTriggered = true;
                     s._ryzenApplyPending = false;
                     s._ryzenAutoApplyOnStartup = false;
+                    s._extra[KeyCpuTuneHeld] = "True";
                     needsGuardSave = true;
                 }
                 if (s._intelApplyPending)
@@ -1053,6 +1064,7 @@ namespace MHelper.Hardware
                     s._intelCrashGuardTriggered = true;
                     s._intelApplyPending = false;
                     s._intelAutoApplyOnStartup = false;
+                    s._extra[KeyCpuTuneHeld] = "True";
                     needsGuardSave = true;
                 }
                 if (needsGuardSave)
@@ -1406,11 +1418,57 @@ namespace MHelper.Hardware
             return res;
         }
 
+        private const string KeyIntelBaseline = "Intel.Baseline";
+
+        /// <summary>Gives the controller the laptop's own limits saved by an earlier run (they outlive M-Helper until a restart).</summary>
+        private void LoadIntelBaseline(IntelMsrController intel)
+        {
+            if (intel.Baseline == null) intel.Baseline = IntelBaseline.Parse(GetExtra(KeyIntelBaseline));
+        }
+
+        private bool NoteIntelBaseline(IntelMsrController intel)
+        {
+            string text = intel.Baseline.ToString();
+            if (GetExtra(KeyIntelBaseline) == text) return false;
+            SetExtra(KeyIntelBaseline, text);
+            return true;
+        }
+
+        /// <summary>A limit M-Helper wrote may still be in the CPU: an apply without it puts the laptop's own back.</summary>
+        internal bool IntelHasOurs(IntelMsrController intel)
+        {
+            if (intel == null) return false;
+            LoadIntelBaseline(intel);
+            return intel.Baseline.AnyOurs;
+        }
+
+        /// <summary>
+        /// Sends exactly the live Intel settings: what is ticked is applied, what isn't goes back to the laptop's own value.
+        /// Nothing ticked and nothing of ours left: does nothing. guard = false only when M-Helper quits (nothing would clear
+        /// the crash marker any more; these values ran before).
+        /// </summary>
+        internal void ApplyIntelSettings(IntelMsrController intel, bool guard)
+        {
+            IntelSnapshotSettings i = GetIntelSnapshot();
+            // It crashed the PC: not sent again until the user presses Apply.
+            if (CpuTuneHeld) i.Pl1Enabled = i.Pl2Enabled = i.TempEnabled = i.UvEnabled = false;
+            if (!i.Pl1Enabled && !i.Pl2Enabled && !i.TempEnabled && !i.UvEnabled && !IntelHasOurs(intel)) return;
+            int? pl1 = i.Pl1Enabled ? (int?)i.Pl1Watts : null, pl2 = i.Pl2Enabled ? (int?)i.Pl2Watts : null;
+            int? temp = i.TempEnabled ? (int?)i.TempLimitC : null;
+            int? uv = i.UvEnabled ? (int?)i.UvMv : null, uvCache = i.UvEnabled ? (int?)i.UvCacheMv : null;
+            if (guard) { ApplyIntelWithCrashGuard(intel, pl1, pl2, temp, uv, uvCache); return; }
+            LoadIntelBaseline(intel);
+            intel.ApplyTuning(pl1, pl2, temp, uv, uvCache);
+            string err;
+            if (NoteIntelBaseline(intel)) Save(out err);
+        }
+
         public IntelApplyResult ApplyIntelWithCrashGuard(IntelMsrController intel, int? pl1, int? pl2, int? temp, int? uvMv = null, int? uvCacheMv = null)
         {
             if (intel == null)
                 return new IntelApplyResult { Ok = false, Summary = L.T("Intel MSR controller unavailable.") };
 
+            LoadIntelBaseline(intel);
             string saveErr;
             bool wasPending;
             lock (_gate)
@@ -1435,6 +1493,8 @@ namespace MHelper.Hardware
 
             lock (_gate)
             {
+                string saveBaseErr;
+                if (NoteIntelBaseline(intel)) SaveLocked(out saveBaseErr);
                 // Disarm only when nothing reached the hardware; a partial apply stays guarded. An earlier
                 // apply's pending flag stays (the re-armed timer clears it when it fires).
                 if (!res.Ok && !res.AnythingApplied && !wasPending && _guardedApplies == 1)

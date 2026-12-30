@@ -1265,7 +1265,7 @@ namespace MHelper
             }
             else
             {
-                SetAppliedMessage(res.Summary, enableAuto);
+                SetAppliedMessage(res.Summary, enableAuto, anyOn);
             }
         }
 
@@ -1274,8 +1274,17 @@ namespace MHelper
             if (_chkCo == null) return;
 
             bool uvChecked = _chkUv != null && _chkUv.Checked;
-            if (!_chkCo.Checked && !_chkTdp.Checked && !_chkTemp.Checked && !uvChecked)
+            bool anyOn = _chkCo.Checked || _chkTdp.Checked || _chkTemp.Checked || uvChecked;
+            bool hasOurs = _settings.IntelHasOurs(_intel);   // something M-Helper set may still be in the CPU
+            // A box that was on and is now off, but the laptop's own value isn't known (set by an older version of M-Helper).
+            IntelSnapshotSettings before = _settings.GetIntelSnapshot();
+            bool unsure = (before.Pl1Enabled && !_chkCo.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Pl1))
+                || (before.Pl2Enabled && !_chkTdp.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Pl2))
+                || (before.TempEnabled && !_chkTemp.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Temp))
+                || (before.UvEnabled && before.UvMv != 0 && !uvChecked && !_intel.Baseline.KnowsStock(IntelBaseline.UvCore));
+            if (!anyOn && !hasOurs)
             {
+                _intelWantPl1 = _intelWantPl2 = _intelWantTemp = null;
                 if (!_chkAutoApply.Checked)
                 {
                     _settings.UpdateIntelPreferences(false, false, _sldCo.Value, false, _sldTdp.Value, false, _sldTemp.Value);
@@ -1283,7 +1292,9 @@ namespace MHelper
                     string disErr;
                     if (_settings.Save(out disErr))
                     {
-                        _lblRyzenResult.Text = L.T("Auto-apply disabled; check PL1, PL2, or Temp to apply Intel limits.");
+                        _lblRyzenResult.Text = unsure
+                            ? L.T("Unticked limits may stay on until you restart Windows.")
+                            : L.T("Auto-apply disabled; check PL1, PL2, or Temp to apply Intel limits.");
                         _lblRyzenResult.ForeColor = TextMuted;
                     }
                     else
@@ -1336,8 +1347,8 @@ namespace MHelper
                 _intelWantPl2 = res.EffectivePl2W;
             }
 
-            bool enableAuto = _chkAutoApply.Checked && usable;
-            if (_chkAutoApply.Checked && !usable)
+            bool enableAuto = _chkAutoApply.Checked && usable && anyOn;
+            if (_chkAutoApply.Checked && !enableAuto)
             {
                 _loading = true;
                 _chkAutoApply.Checked = false;
@@ -1366,7 +1377,15 @@ namespace MHelper
             }
             else
             {
-                SetAppliedMessage(res.PartlyApplied ? res.AppliedText : res.Summary, enableAuto);
+                unsure |= res.NotPutBack;
+                if (res.Summary.Length > 0) SetAppliedMessage(res.PartlyApplied ? res.AppliedText : res.Summary, enableAuto, anyOn);
+                else if (unsure) _lblRyzenResult.Text = "";
+                else SetAppliedMessage(L.T("the laptop's own limits"), enableAuto, anyOn);   // ours were already gone
+                if (unsure)
+                {
+                    _lblRyzenResult.Text = (_lblRyzenResult.Text + " " + L.T("Unticked limits may stay on until you restart Windows.")).Trim();
+                    _lblRyzenResult.ForeColor = AccentAmber;
+                }
                 if (res.PartlyApplied) _lblRyzenResult.Text += " " + res.RefusedText;
                 if (res.UndervoltBlocked || res.PartlyApplied) _lblRyzenResult.ForeColor = AccentAmber;
             }
@@ -1399,11 +1418,14 @@ namespace MHelper
             return L.F("Something changed your limits again ({0}). Close other tuning apps (ThrottleStop, XTU) or check the laptop's power mode, then Apply again.", string.Join(", ", parts.ToArray()));
         }
 
-        private void SetAppliedMessage(string summary, bool autoApply)
+        // anyOn: something is ticked, so there is something to keep after a reboot.
+        private void SetAppliedMessage(string summary, bool autoApply, bool anyOn)
         {
             string tail;
             Color color = AccentGreen;
-            if (!autoApply)
+            if (!anyOn)
+                tail = "";
+            else if (!autoApply)
                 tail = L.T("Not kept after a reboot (tick Auto-apply to keep it).");
             else if (StartupTask.IsEnabled())
                 tail = L.T("Kept after reboot and sleep (60 s safety check).");
@@ -1412,7 +1434,7 @@ namespace MHelper
                 tail = L.T("To keep it after a reboot, turn on Run on Startup in the main window.");
                 color = AccentAmber;
             }
-            _lblRyzenResult.Text = L.F("Applied: {0}. {1}", summary, tail);
+            _lblRyzenResult.Text = L.F("Applied: {0}. {1}", summary, tail).TrimEnd();
             _lblRyzenResult.ForeColor = color;
         }
 
