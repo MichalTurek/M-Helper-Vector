@@ -132,6 +132,9 @@ namespace MHelper.Hardware
         private readonly string _settingsPath;
         private readonly Dictionary<string, int> _msiServiceOriginalStart = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         // Namespaced feature settings ("Area.Key", e.g. "Gpu.CoreMhz", "Ovl.Row1Color"): kept as text, written back as-is.
+#if VECTOR_PROBE
+        internal bool LoadedForProbe { get { return _loadedFromFile; } }
+#endif
         private bool _loadedFromFile;   // false = no ini yet, or it could not be read (then these are only defaults)
         private readonly SortedDictionary<string, string> _extra = new SortedDictionary<string, string>(StringComparer.Ordinal);
         private UiCategorySettings _categories = new UiCategorySettings();
@@ -949,9 +952,6 @@ namespace MHelper.Hardware
         }
 
         /// <summary>Same as Load() but without crash-guard / game recovery and never saves: for read-only users (hardware report).</summary>
-#if VECTOR_PROBE
-        internal bool LoadedForProbe { get { return _loadedFromFile; } }
-#endif
         public static AppSettings LoadReadOnly()
         {
             return LoadFrom(null, true);

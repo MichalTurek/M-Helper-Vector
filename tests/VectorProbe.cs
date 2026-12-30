@@ -58,6 +58,8 @@ namespace MHelper
             try
             {
                 if (args.Length == 1 && args[0] == "--test") { VectorChecks.Run(); return 0; }
+                if (args.Length == 1 && args[0] == "--stream") { StreamSamples(true); return 0; }
+                if (args.Length == 1 && args[0] == "--offline-stream") { StreamSamples(false); return 0; }
                 if (args.Length != 2 || args[0] != "--report") return 2;
                 using (var saved = AppSettings.LoadReadOnly())
                 {
@@ -127,6 +129,35 @@ namespace MHelper
             else Number(name, target, watts, 1.5, "MSR, tolerance 1.5 W");
         }
 
+        // One CPU sample per request from the NVIDIA logger. EOF closes all driver handles.
+        private static void StreamSamples(bool live)
+        {
+            var json = new JavaScriptSerializer();
+            using (var cpu = live ? new IntelMsrController() : null)
+            {
+                double watts;
+                uint bits;
+                bool available = live && cpu.ReadDiagnostics().Ok;
+                if (available) cpu.TryReadLivePower(out watts, out bits);
+                while (Console.ReadLine() == "sample")
+                {
+                    int max = 0, avg = 0;
+                    string limits = null, reason = null, power = null;
+                    if (available)
+                    {
+                        if (cpu.TryReadLivePower(out watts, out bits)) power = watts.ToString("0.0");
+                        cpu.TryReadOverlayClocks(true, out max, out avg, out limits, out reason);
+                    }
+                    Console.WriteLine(json.Serialize(new {
+                        CpuTime = DateTimeOffset.Now.ToString("o"),
+                        CpuW = power ?? "N/A", CpuMaxMHz = max > 0 ? max.ToString() : "N/A",
+                        CpuPAvgMHz = avg > 0 ? avg.ToString() : "N/A",
+                        CpuLimits = limits ?? "N/A", CpuReason = reason ?? "N/A"
+                    }));
+                }
+            }
+        }
+
         private static void Intel()
         {
             var pref = settings.GetIntelSnapshot();
@@ -194,6 +225,11 @@ namespace MHelper
                 lower ? "WARN" : "INFO", lower ? "Lower than the MSR limit" : "Independent firmware limit");
         }
 
+        internal static bool CompareGpuOffsets(bool enabled, bool curveLab)
+        {
+            return enabled && !curveLab;
+        }
+
         private static void Nvidia()
         {
             string detail, err;
@@ -205,7 +241,7 @@ namespace MHelper
             var gpu = GpuTuning.Read(false, out err);
             bool ok = gpu != null && gpu.Awake && String.IsNullOrEmpty(err);
             if (!ok) Info("NVAPI P0", null, err ?? "GPU sleeping or unavailable");
-            bool compare = enabled && !lab;
+            bool compare = CompareGpuOffsets(enabled, lab);
             int core = settings.GetExtraInt(GpuTuning.KeyCore, 0), mem = settings.GetExtraInt(GpuTuning.KeyMem, 0);
             Number("GPU core delta MHz", compare ? (double?)core : null,
                 ok && gpu.HasCoreOffset ? (double?)gpu.CoreMhz : null, 5, "P0 offset, tolerance 5 MHz");

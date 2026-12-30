@@ -22,6 +22,10 @@ try {
     & (Join-Path $PSScriptRoot 'build.ps1') -VectorProbe -Out $exe
     & $exe --test
     if ($LASTEXITCODE -ne 0) { throw "Vector probe tests failed ($LASTEXITCODE)" }
+    $missing = 'sample' | & $exe --offline-stream | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $missing.CpuW -ne 'N/A' -or $missing.CpuLimits -ne 'N/A') {
+        throw 'Missing sensors must remain unavailable'
+    }
     if (!$Full) { return }
 
     # The controller validates the bundled modules before using an existing driver.
@@ -63,7 +67,23 @@ try {
     $rows | Group-Object Status | ForEach-Object { Write-Host "$($_.Name) $($_.Count)" }
     Write-Host "Report saved to $out"
     Write-Host 'DIFF is a difference from saved settings. UNKNOWN is an unverified reading.'
-    if ($Seconds) { & $watch -Seconds $Seconds }
+    if ($Seconds) {
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $exe
+        $start.Arguments = '--stream'
+        $start.UseShellExecute = $false
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.CreateNoWindow = $true
+        $reader = [Diagnostics.Process]::Start($start)
+        try {
+            & $watch -Seconds $Seconds -CpuReader $reader
+        } finally {
+            $reader.StandardInput.Close()
+            if (!$reader.WaitForExit(3000)) { $reader.Kill(); $reader.WaitForExit() }
+            $reader.Dispose()
+        }
+    }
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

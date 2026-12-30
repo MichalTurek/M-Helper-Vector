@@ -1,0 +1,31 @@
+# Vector performance tests
+
+Run from the repository root in 64-bit Windows PowerShell 5.1. You can leave M-Helper running. The temporary builds use separate filenames and the current checkout. The tests do not install or launch the desktop app.
+
+```powershell
+.\Test-VectorPerformance.ps1
+.\Test-VectorPerformance.ps1 -Full
+.\Test-VectorPerformance.ps1 -Full -Seconds 180
+```
+
+With no switches, the runner executes the profile regression suite, parses synthetic telemetry and runs the real Intel tuning logic against simulated registers. It exercises firmware overrides, ignored writes, BIOS locks, voltage encoding and rollback, fan curves, sleep and power-source decisions, Curve Lab ownership, NVIDIA clock argument generation and P0 buffer layout. No hardware tuning commands run in this mode. GitHub Actions uses this mode. The optional `-Assembly` supplies the main executable to the first suite only.
+
+## Reading the laptop
+
+`-Full` adds a timestamped JSON file to the current directory. It reads the saved M-Helper INI, Windows power policies, Intel sensors, the existing MSI WMI provider, NVIDIA P0 offsets and a short nvidia-smi snapshot. Some readings require an existing PawnIO driver, compatible firmware and elevated access. The script does not install drivers or register WMI classes. It sends Intel OC mailbox read requests for core and cache. No voltage, clock, fan or power target is applied to live hardware. Querying the GPU can wake it.
+
+| Status | Meaning |
+| --- | --- |
+| MATCH | The observed setting agrees with a saved target within the stated tolerance. |
+| DIFF | The reading differs. Check which profile is active and whether auto-apply is enabled. |
+| WARN | A possible constraint or conflict, such as a lower MMIO limit or an NVIDIA clock event. |
+| INFO | A measurement or policy with no comparable target. |
+| UNKNOWN | A missing or unverifiable reading. |
+
+The CPU values in mV are offsets. The P0 deltas are offsets in MHz. Neither measures the entire GPU voltage/frequency curve. The clock ceiling and Dynamic Boost cannot be proven from instantaneous clocks and watts. The saved INI can differ from pending changes in the UI. A difference alone does not establish a fault. Simulated tests throw on failure. Hardware findings are diagnostic and do not determine the script exit code.
+
+## Reproducing a drop
+
+Start the game first. Use the same replay section, charger, graphics and frame limit for both runs. Allow each mode to settle before starting a trace. Use separate runs for Balanced and Extreme. Note the local time of the FPS drop, since the logger does not capture FPS.
+
+`-Full -Seconds 180` also saves a CSV with sequential NVIDIA and Intel samples roughly once a second. Time and CpuTime are separate timestamps. CPU package power is an interval average and the first value can be unavailable. CPU MAX and P-AVG use M-Helper's existing clock reader on supported CPUs. Missing sensors stay unavailable. Watch for changes in GPU load, power cap flags, CPU clocks and active limit reasons at the same time. A low GPU draw by itself cannot identify a power cap. The trace requires nvidia-smi. The JSON snapshot is saved first even when tracing is unavailable.

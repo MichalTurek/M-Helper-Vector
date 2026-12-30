@@ -5,7 +5,8 @@
 param(
     [ValidateRange(1,1800)][int]$Seconds = 90,
     [switch]$SelfTest,
-    [switch]$Snapshot
+    [switch]$Snapshot,
+    [Diagnostics.Process]$CpuReader
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -43,6 +44,13 @@ function ConvertFrom-VectorSample([string]$Line, [string[]]$Columns, [string]$Po
     return [pscustomobject]$row
 }
 
+function Add-VectorCpuSample($Row, $Cpu) {
+    foreach ($field in 'CpuTime','CpuW','CpuMaxMHz','CpuPAvgMHz','CpuLimits','CpuReason') {
+        $value = if ($null -eq $Cpu) { 'N/A' } else { $Cpu.$field }
+        Add-Member -InputObject $Row -MemberType NoteProperty -Name $field -Value $value
+    }
+}
+
 if ($SelfTest) {
     $cols = @($basic.Keys) + @($optional.Keys)
     $row = ConvertFrom-VectorSample '0, P0, 98, 159.57, 2340, 64, 170.00, Active, Not Active, Not Active, Not Active, 12000' $cols Online
@@ -52,6 +60,14 @@ if ($SelfTest) {
     $row = ConvertFrom-VectorSample '1, P8, 2, [N/A], 210, 41' @($basic.Keys) Offline
     if ($row.Index -ne '1' -or $row.DrawW -ne '[N/A]' -or $row.PowerCap -ne 'N/A' -or $row.EnforcedLimitW -ne 'N/A') {
         throw 'Unavailable fields were misread'
+    }
+    Add-VectorCpuSample $row $null
+    if ($row.CpuW -ne 'N/A' -or $row.Index -ne '1') { throw 'Missing CPU sample misread' }
+    $paired = ConvertFrom-VectorSample '0, P0, 98, 159.57, 2340, 64' @($basic.Keys) Online
+    $cpu = [pscustomobject]@{CpuTime='T1';CpuW='28.2';CpuMaxMHz='3900';CpuPAvgMHz='3800';CpuLimits='MSR 45W/90W';CpuReason='PL1'}
+    Add-VectorCpuSample $paired $cpu
+    if ($paired.CpuReason -ne 'PL1' -or $paired.CpuW -ne '28.2' -or $paired.DrawW -ne '159.57') {
+        throw 'Paired CPU and GPU samples were misaligned'
     }
     $rejected = $false
     try { $null = ConvertFrom-VectorSample '0, P0' $cols Online } catch { $rejected = $true }
@@ -79,14 +95,29 @@ if (!$Snapshot) {
 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $rows = 0
+$readCpu = $null -ne $CpuReader
 do {
     $start = $timer.ElapsedMilliseconds
     $lines = @(& $smi ("--query-gpu=" + ($fields -join ',')) '--format=csv,noheader,nounits')
     if ($LASTEXITCODE -ne 0 -or !$lines.Count) { throw 'GPU query failed. Check nvidia-smi.exe.' }
     $powerSource = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()
+    $cpu = $null
+    if ($readCpu) {
+        try {
+            $CpuReader.StandardInput.WriteLine('sample')
+            $CpuReader.StandardInput.Flush()
+            $pending = $CpuReader.StandardOutput.ReadLineAsync()
+            if (!$pending.Wait(2500) -or !$pending.Result) { throw 'No CPU response' }
+            $cpu = $pending.Result | ConvertFrom-Json
+        } catch {
+            $readCpu = $false
+            Write-Warning 'CPU reader unavailable. Continuing GPU trace.'
+        }
+    }
     foreach ($line in $lines) {
         $row = ConvertFrom-VectorSample $line $columns $powerSource
         if ($Snapshot) { $row; continue }
+        if ($null -ne $CpuReader) { Add-VectorCpuSample $row $cpu }
         if ($rows -eq 0) {
             $row | Export-Csv -LiteralPath $csv -Encoding UTF8 -NoTypeInformation -NoClobber
         } else {

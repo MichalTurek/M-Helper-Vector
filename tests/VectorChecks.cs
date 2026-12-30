@@ -195,6 +195,12 @@ namespace MHelper
 
         private static void Graphics()
         {
+            int mv, mhz;
+            Check(GpuTuning.TryCurveMarker("mhz=2500\r\nmv=870", out mv, out mhz) && mv == 870 && mhz == 2500, "Curve Lab reserves clocks");
+            Check(!GpuTuning.TryCurveMarker("mhz=2500\nmv=0", out mv, out mhz), "Curve Lab reset");
+            Check(!GpuTuning.TryCurveMarker("mv=invalid", out mv, out mhz), "malformed curve marker");
+            Check(!VectorProbe.CompareGpuOffsets(true, true) && VectorProbe.CompareGpuOffsets(true, false)
+                && !VectorProbe.CompareGpuOffsets(false, false), "respect Curve Lab ownership");
             var info = GpuTuning.DefaultInfo("NVIDIA GeForce RTX 5080 Laptop GPU");
             int core = 9999, memory = -9999;
             GpuTuning.ClampOffsets(info, ref core, ref memory);

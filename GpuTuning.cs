@@ -56,6 +56,20 @@ namespace MHelper
         // that) or one of its scans is running. Read-only contract with the lab:
         //   %ProgramData%\GpuCurveLab\gpu-curve.txt  lines "mv=", "mhz=" (mv > 0 = a lab curve is applied)
         //   mutex Global\GpuCurveLab.Scan             held while a scan runs
+        internal static bool TryCurveMarker(string text, out int mv, out int mhz)
+        {
+            mv = mhz = 0;
+            foreach (string line in text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int i = line.IndexOf('=');
+                if (i <= 0) continue;
+                string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
+                if (k == "mv") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mv);
+                else if (k == "mhz") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mhz);
+            }
+            return mv > 0;
+        }
+
         public static bool CurveLabInUse(out string detail)
         {
             detail = null;
@@ -94,16 +108,8 @@ namespace MHelper
                     catch (IOException) { if (attempt >= 4) break; System.Threading.Thread.Sleep(50); }
                 }
                 if (text == null) { detail = L.T("GPU Curve Lab is saving its settings."); return true; }
-                int mv = 0, mhz = 0;
-                foreach (string line in text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    int i = line.IndexOf('=');
-                    if (i <= 0) continue;
-                    string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
-                    if (k == "mv") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mv);
-                    else if (k == "mhz") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mhz);
-                }
-                if (mv <= 0) return false;
+                int mv, mhz;
+                if (!TryCurveMarker(text, out mv, out mhz)) return false;
                 detail = L.F("GPU Curve Lab has a curve applied ({0} MHz at {1} mV). Press \"Reset to stock\" there to use M-Helper's GPU tuning again.", mhz, mv);
                 return true;
             }
