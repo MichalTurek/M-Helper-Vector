@@ -3,6 +3,7 @@ using System.IO;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
@@ -73,6 +74,7 @@ namespace MHelper
                         Info("CPU hold", settings.CpuTuneHeld);
                         Info("Intel auto apply", settings.GetIntelSnapshot().AutoApplyOnStartup);
                     }
+                    Section("Administrator access", Access);
                     Section("Power policy", WindowsPolicy);
                     Section("Intel", Intel);
                     Section("NVIDIA", Nvidia);
@@ -99,11 +101,20 @@ namespace MHelper
             Info(name + " DC", PowerReadDCValueIndex(IntPtr.Zero, scheme, ref sub, ref key, out v) == 0 ? v.ToString() : null, "Base plan index");
         }
 
+        private static void Access()
+        {
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                Info("Administrator access", admin, admin ? "Probe process" : "Some CPU and MSI EC readings may require an elevated shell");
+            }
+        }
+
         private static void WindowsPolicy()
         {
             PowerLineStatus ac = SystemInformation.PowerStatus.PowerLineStatus;
             Info("Power source", ac == PowerLineStatus.Unknown ? null : ac.ToString());
-            if (settings.LoadedForProbe) Info("AC/DC rule", MainForm.PowerRuleFor(settings, ac), "Manual selections can override this rule");
+            if (settings.LoadedForProbe) Info("AC/DC rule", MainForm.PowerRuleFor(settings, ac), "Configured rule only. See MSI mode for actual EC state");
             IntPtr scheme;
             if (PowerGetActiveScheme(IntPtr.Zero, out scheme) == 0 && scheme != IntPtr.Zero)
             {
@@ -170,7 +181,13 @@ namespace MHelper
                 if (!d.Ok)
                 {
                     Info("Intel MSR", null, d.Error);
-                    Info("MSR PL1/PL2, TCC, offsets and clocks", null, "Requires compatible Intel CPU, PawnIO and read access");
+                    const string unavailable = "Read-back unavailable";
+                    Number("PL1 W", pl1, null, 1.5, unavailable);
+                    Number("PL2 W", pl2, null, 1.5, unavailable);
+                    Number("CPU limit C", compare && pref.TempEnabled ? (double?)pref.TempLimitC : null, null, 0, unavailable);
+                    Number("Core offset mV", compare && pref.UvEnabled ? (double?)pref.UvMv : null, null, 2, unavailable);
+                    Number("Cache offset mV", compare && pref.UvEnabled ? (double?)pref.UvCacheMv : null, null, 2, unavailable);
+                    Info("MMIO and CPU clocks", null, unavailable);
                     return;
                 }
                 if (pl2.HasValue && (pl1.HasValue || d.Pl1Enabled))
@@ -236,6 +253,7 @@ namespace MHelper
             bool lab = GpuTuning.CurveLabInUse(out detail);
             bool enabled = settings.LoadedForProbe && settings.GetExtraBool(MainForm.KeyCatGpu, true) &&
                 settings.GetExtraBool(GpuTuning.KeyEnabled, false);
+            if (settings.LoadedForProbe) Info("GPU tuning enabled", enabled, "Saved category and tuning flags");
             Add("Curve Lab", null, lab ? "Reserved" : "No marker", lab && enabled ? "WARN" : "INFO",
                 lab ? "Curve Lab takes precedence. Live V/F curve unverified." : "Marker only");
             var gpu = GpuTuning.Read(false, out err);
@@ -258,7 +276,13 @@ namespace MHelper
             string err;
             using (var ec = MsiAcpi.TryOpen(out err))
             {
-                if (ec == null || !ec.CanWrite) { Info("MSI EC", null, err ?? "Unsupported firmware or unavailable WMI"); return; }
+                if (ec == null || !ec.CanWrite)
+                {
+                    Info("MSI EC", null, err ?? "Unsupported firmware or unavailable WMI");
+                    Info("MSI mode", null, "No verified EC read-back");
+                    Info("Cooler Boost and fans", null, "No verified EC read-back");
+                    return;
+                }
                 byte? shift = ec.ReadEc(MsiAcpi.RegShiftMode), cb = ec.ReadEc(MsiAcpi.RegCoolerBoost);
                 string mode = shift.HasValue && Enum.IsDefined(typeof(ShiftMode), (int)shift.Value) ? ((ShiftMode)shift.Value).ToString() : null;
                 string target = game ? settings.GetExtra("Game.Profile.Shift") : null;

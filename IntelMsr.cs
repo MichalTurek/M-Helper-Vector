@@ -426,14 +426,25 @@ namespace MHelper.Hardware
 
             IntPtr raw = CreateFile(DevicePathNew, GenericReadWrite, ShareReadWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
             if (raw == IntPtr.Zero || raw == new IntPtr(-1))
-                raw = CreateFile(DevicePathOld, GenericReadWrite, ShareReadWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
-
-            if (raw == IntPtr.Zero || raw == new IntPtr(-1))
             {
-                error = RyzenSmuController.IsPawnIoInstalled()
-                    ? L.T("PawnIO driver installed but device handle could not be opened (try rebooting).")
-                    : L.T("PawnIO driver is not installed. Click 'Install PawnIO' first.");
-                return false;
+#if VECTOR_PROBE
+                int primaryError = Marshal.GetLastWin32Error();
+#endif
+                raw = CreateFile(DevicePathOld, GenericReadWrite, ShareReadWrite, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero);
+                if (raw == IntPtr.Zero || raw == new IntPtr(-1))
+                {
+#if VECTOR_PROBE
+                    int fallbackError = Marshal.GetLastWin32Error();
+                    error = "PawnIO open failed. Win32 primary " + primaryError + ", fallback " + fallbackError + ".";
+                    if (primaryError == 5 || fallbackError == 5) error += " Access denied.";
+                    else if (primaryError == 32 || fallbackError == 32) error += " Sharing violation.";
+#else
+                    error = RyzenSmuController.IsPawnIoInstalled()
+                        ? L.T("PawnIO driver installed but device handle could not be opened (try rebooting).")
+                        : L.T("PawnIO driver is not installed. Click 'Install PawnIO' first.");
+#endif
+                    return false;
+                }
             }
 
             uint returned;

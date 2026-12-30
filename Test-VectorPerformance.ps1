@@ -57,7 +57,9 @@ try {
         }
     }
     $out = Join-Path (Get-Location).Path ('VectorPerformance-' + $stamp.ToString('yyyyMMdd-HHmmss-fff') + '.json')
+    $comparisons = @($rows | Where-Object { $_.Status -in 'MATCH','DIFF' }).Count
     $report = [ordered]@{
+        ComparedSettings = $comparisons
         Captured = $stamp.ToString('o')
         Checks = $rows
         Nvidia = $samples
@@ -66,6 +68,14 @@ try {
     $rows | Format-Table Status,Check,Saved,Observed,Note -AutoSize -Wrap | Out-String -Width 160 | Write-Host
     $rows | Group-Object Status | ForEach-Object { Write-Host "$($_.Name) $($_.Count)" }
     Write-Host "Report saved to $out"
+    Write-Host "Hardware settings compared: $comparisons"
+    if (!$comparisons) {
+        Write-Warning 'No saved setting could be compared to hardware. Passing simulations do not verify live settings.'
+    }
+    if (($rows | Where-Object { $_.Check -eq 'Administrator access' -and $_.Observed -eq 'False' }) -and
+        ($rows | Where-Object { $_.Status -eq 'UNKNOWN' -and $_.Check -in 'Intel MSR','MSI EC' })) {
+        Write-Warning 'CPU or EC readings missing. Retry -Full from an administrator PowerShell window.'
+    }
     Write-Host 'DIFF is a difference from saved settings. UNKNOWN is an unverified reading.'
     if ($Seconds) {
         $start = New-Object System.Diagnostics.ProcessStartInfo
