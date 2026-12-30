@@ -1,4 +1,4 @@
-param([string]$Out) # optional output path (e.g. while M-Helper.exe is running and locked)
+param([string]$Out, [switch]$VectorProbe) # optional output path (e.g. while M-Helper.exe is running and locked)
 $ErrorActionPreference = "Stop"
 $dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -9,19 +9,27 @@ if (-not (Test-Path $csc)) {
 
 $outExe = if ($Out) { $Out } else { Join-Path $dir "M-Helper.exe" }
 
+# The diagnostics executable is always separate, runs as the caller and is never packaged.
+if ($VectorProbe) {
+    if (!$Out -or [IO.Path]::GetFileName($Out) -ne 'VectorProbe.exe') { throw 'Specify -Out <path>\VectorProbe.exe' }
+    $targetArgs = @('/target:exe', '/main:MHelper.VectorProbe', '/define:VECTOR_PROBE',
+        (Join-Path $dir 'tests\VectorProbe.cs'), (Join-Path $dir 'tests\VectorChecks.cs'))
+} else {
+    $targetArgs = @('/target:winexe', "/win32manifest:$(Join-Path $dir 'app.manifest')")
+}
+
 Push-Location $dir   # /resource paths are relative: csc rejects a quoted path with spaces there
 # UI translations: every lang\<code>.json is embedded as MHelper.Lang.<code>.json (see Lang.cs).
 $langRes = @(Get-ChildItem -Path (Join-Path $dir 'lang') -Filter '*.json' -ErrorAction SilentlyContinue |
     Sort-Object Name | ForEach-Object { "/resource:lang\$($_.Name),MHelper.Lang.$($_.Name)" })
 & $csc `
     /nologo `
-    /target:winexe `
+    $targetArgs `
     /platform:x64 `
     /optimize+ `
     /debug- `
     /warn:4 `
     /warnaserror+ `
-    /win32manifest:"$(Join-Path $dir 'app.manifest')" `
     /out:"$outExe" `
     /r:System.dll `
     /r:System.Drawing.dll `

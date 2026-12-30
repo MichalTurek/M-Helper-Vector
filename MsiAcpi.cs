@@ -526,7 +526,12 @@ namespace MHelper.Hardware
 
         public static MsiAcpi TryOpen(out string error)
         {
+#if VECTOR_PROBE
+            // Diagnostics may use an existing provider, never install or repair it.
+            string regErr = null;
+#else
             string regErr = WmiSchema.EnsureRegistered();
+#endif
             string acpiClassName = regErr == null ? WmiSchema.AcpiClass : "MSI_ACPI";
             string pkgClassName = regErr == null ? WmiSchema.PackageClass : "Package_32";
 
@@ -536,9 +541,13 @@ namespace MHelper.Hardware
             if (!TryBind(acpiClassName, pkgClassName, out scope, out inst, out pkgClass, out error))
             {
                 // No MSI_ACPI: older MSI BIOS may still have the WMI data blocks. Only firmware with a known map opens.
+#if VECTOR_PROBE
+                return null;
+#else
                 MsiAcpi v1 = TryOpenWmiV1();
                 if (v1 != null) error = null;
                 return v1;
+#endif
             }
 
             var acpi = new MsiAcpi(scope, inst, pkgClass, acpiClassName, pkgClassName);
@@ -1722,7 +1731,9 @@ namespace MHelper.Hardware
 
             if (_v1 != null) return _v1.Reconnect();
 
+#if !VECTOR_PROBE
             WmiSchema.EnsureRegisteredUnlocked();
+#endif
             ManagementScope scope;
             ManagementObject inst;
             ManagementClass pkgClass;

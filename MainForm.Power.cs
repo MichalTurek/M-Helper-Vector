@@ -28,10 +28,23 @@ namespace MHelper
 
         private ShiftMode PowerRuleMode()
         {
-            if (!_settings.GetExtraBool(KeyAutoEnabled, false)) return ShiftMode.Unknown;
-            PowerLineStatus ac = SystemInformation.PowerStatus.PowerLineStatus;
-            if (ac == PowerLineStatus.Unknown) return ShiftMode.Unknown;
-            return ParseShift(_settings.GetExtra(ac == PowerLineStatus.Online ? KeyAutoAcMode : KeyAutoBatMode, "None"));
+            return PowerRuleFor(_settings, SystemInformation.PowerStatus.PowerLineStatus);
+        }
+
+        internal static ShiftMode PowerRuleFor(AppSettings settings, PowerLineStatus ac)
+        {
+            if (!settings.GetExtraBool(KeyAutoEnabled, false) || ac == PowerLineStatus.Unknown) return ShiftMode.Unknown;
+            return ParseShift(settings.GetExtra(ac == PowerLineStatus.Online ? KeyAutoAcMode : KeyAutoBatMode, "None"));
+        }
+
+        internal static bool RepeatWake(bool sleeping, bool wokeBefore, int now, int previous)
+        {
+            return !sleeping && wokeBefore && unchecked(now - previous) < SameSleepMs;
+        }
+
+        internal static ShiftMode ResumeRule(AppSettings settings, PowerLineStatus before, PowerLineStatus now)
+        {
+            return before != PowerLineStatus.Unknown && before != now ? PowerRuleFor(settings, now) : ShiftMode.Unknown;
         }
 
         private void InitPowerFeatures()
@@ -279,7 +292,7 @@ namespace MHelper
             lock (_sleepGate)
             {
                 int now = Environment.TickCount;
-                bool same = !_sleeping && _wokeBefore && unchecked(now - _wokeAt) < SameSleepMs;
+                bool same = RepeatWake(_sleeping, _wokeBefore, now, _wokeAt);
                 _sleeping = false;
                 if (same) return;
                 _wokeBefore = true;
@@ -325,7 +338,7 @@ namespace MHelper
                     Thread.Sleep(ResumeEcMs);
                     if (IsDisposed) return;
                     // Same power source: a mode picked by hand stays, as it does without a sleep.
-                    ShiftMode rule = acBefore != PowerLineStatus.Unknown && SystemInformation.PowerStatus.PowerLineStatus != acBefore ? PowerRuleMode() : ShiftMode.Unknown;
+                    ShiftMode rule = ResumeRule(_settings, acBefore, SystemInformation.PowerStatus.PowerLineStatus);
                     if (rule != ShiftMode.Unknown) want = rule;
                     else if (SystemTuning.IsMsiHotkeyServiceRunning()) want = ShiftMode.Unknown;   // MSI Center sets its own mode
                     if (want != ShiftMode.Unknown && !GameHoldsSettings && _acpi != null && _acpi.CanWrite)

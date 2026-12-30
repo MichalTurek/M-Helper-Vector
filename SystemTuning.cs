@@ -949,6 +949,9 @@ namespace MHelper.Hardware
         }
 
         /// <summary>Same as Load() but without crash-guard / game recovery and never saves: for read-only users (hardware report).</summary>
+#if VECTOR_PROBE
+        internal bool LoadedForProbe { get { return _loadedFromFile; } }
+#endif
         public static AppSettings LoadReadOnly()
         {
             return LoadFrom(null, true);

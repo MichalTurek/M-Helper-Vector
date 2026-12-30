@@ -145,6 +145,12 @@ namespace MHelper
         private int _gpuAwakePolls;
 
         // Only the Windows power state of the card is read (never wakes it), and only while something is still to apply.
+        internal static bool CountGpuWake(ref int polls, int state)
+        {
+            polls = state == 1 ? polls + 1 : 0;
+            return polls >= GpuWaitAwakePolls;
+        }
+
         private void WaitForGpu()
         {
             if (IsDisposed || _cleanedUp || _gpuWait != null) return;
@@ -154,8 +160,7 @@ namespace MHelper
             _gpuWait.Tick += delegate
             {
                 if (!GpuTuningWanted) { StopGpuWait(); return; }
-                _gpuAwakePolls = _gpuWaitProbe.PowerState() == 1 ? _gpuAwakePolls + 1 : 0;
-                if (_gpuAwakePolls < GpuWaitAwakePolls) return;
+                if (!CountGpuWake(ref _gpuAwakePolls, _gpuWaitProbe.PowerState())) return;
                 StopGpuWait();
                 ApplyGpuTuningAsync(0);   // starts the wait again if NVIDIA's driver still calls it asleep
             };

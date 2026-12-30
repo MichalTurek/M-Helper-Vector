@@ -249,6 +249,20 @@ namespace MHelper.Hardware
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
+#if VECTOR_PROBE
+        private readonly VectorRegisters simulation;
+
+        internal IntelMsrController(VectorRegisters registers)
+        {
+            if (registers == null) throw new ArgumentNullException("registers");
+            simulation = registers;
+            _cpuName = "Vector register fixture";
+            _isIntelCpu = true;
+            _guardKind = GuardKind.None;
+            _guardText = "";
+            Baseline = new IntelBaseline();
+        }
+#endif
         public IntelMsrController()
         {
             string name;
@@ -396,6 +410,9 @@ namespace MHelper.Hardware
 
         private bool EnsureLoadedLocked(out string error)
         {
+#if VECTOR_PROBE
+            if (simulation != null) { error = null; return true; }
+#endif
             if (IsLoaded) { error = null; return true; }
             if (!_isIntelCpu) { error = CpuGuardReason ?? L.T("Unsupported CPU."); return false; }
 
@@ -435,6 +452,9 @@ namespace MHelper.Hardware
 
         private bool ReadMsrLocked(uint msr, out ulong value)
         {
+#if VECTOR_PROBE
+            if (simulation != null) return simulation.Read(msr, out value);
+#endif
             value = 0;
             long[] outBuf = new long[1];
             if (!ExecuteLocked("ioctl_read_msr", new long[] { unchecked((long)msr) }, outBuf))
@@ -663,6 +683,11 @@ namespace MHelper.Hardware
 
         private bool WriteMsrLocked(uint msr, ulong value)
         {
+#if VECTOR_PROBE
+            if (simulation != null) return simulation.Write(msr, value);
+            // Live probe permits only the two voltage query commands. Never set an offset.
+            if (msr != MsrOcMailbox || (value != 0x8000001000000000UL && value != 0x8000021000000000UL)) return false;
+#endif
             return ExecuteLocked("ioctl_write_msr", new long[] { unchecked((long)msr), unchecked((long)value) }, new long[0]);
         }
 
@@ -711,6 +736,9 @@ namespace MHelper.Hardware
         public bool TryReadMmioPowerLimits(out double pl1W, out bool pl1On, out double pl2W, out bool pl2On, out ulong raw, out string error)
         {
             pl1W = pl2W = 0; pl1On = pl2On = false; raw = 0;
+#if VECTOR_PROBE
+            if (simulation != null) { error = "Simulated MSR only"; return false; }
+#endif
             lock (_sync)
             {
                 if (_disposed) { error = "disposed"; return false; }

@@ -1,0 +1,69 @@
+# Windows PowerShell 5.1 x64. No switches = isolated tests only.
+# -Full also reads the current machine. -Seconds N adds a timed NVIDIA trace.
+[CmdletBinding()]
+param(
+    [switch]$Full,
+    [ValidateRange(0,1800)][int]$Seconds = 0,
+    [string]$Assembly
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2.0
+if (!$Full -and $Seconds) { throw 'Use -Full to opt into hardware sampling.' }
+if (![Environment]::Is64BitProcess) { throw 'Run 64-bit Windows PowerShell.' }
+$watch = Join-Path $PSScriptRoot 'tests\Watch-VectorPower.ps1'
+$regression = Join-Path $PSScriptRoot 'tests\VectorPower.ps1'
+if ($Assembly) { & $regression -Assembly $Assembly } else { & $regression }
+& $watch -SelfTest
+
+$dir = Join-Path ([IO.Path]::GetTempPath()) ('vector-probe-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $dir
+try {
+    $exe = Join-Path $dir 'VectorProbe.exe'
+    & (Join-Path $PSScriptRoot 'build.ps1') -VectorProbe -Out $exe
+    & $exe --test
+    if ($LASTEXITCODE -ne 0) { throw "Vector probe tests failed ($LASTEXITCODE)" }
+    if (!$Full) { return }
+
+    # The controller validates the bundled modules before using an existing driver.
+    foreach ($module in 'IntelMSR.bin','IntelMCHBAR.bin') {
+        $path = Join-Path $PSScriptRoot $module
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Copy-Item -LiteralPath $path -Destination $dir }
+    }
+    $stamp = [DateTimeOffset]::Now
+    $raw = Join-Path $dir 'snapshot.json'
+    Write-Host 'Reading current hardware. NVIDIA queries may wake the GPU.'
+    & $exe --report $raw
+    if ($LASTEXITCODE -ne 0) { throw "Hardware snapshot failed ($LASTEXITCODE)" }
+    $rows = @(Get-Content -LiteralPath $raw -Raw -Encoding UTF8 | ConvertFrom-Json | ForEach-Object { $_ })
+    $samples = @()
+    try {
+        $samples = @(& $watch -Snapshot)
+    } catch {
+        Write-Warning 'NVIDIA telemetry unavailable. Other checks remain valid.'
+    }
+    if (!$samples.Count) {
+        $rows += [pscustomobject]@{ Check='NVIDIA telemetry'; Saved=$null; Observed=$null; Status='UNKNOWN'; Note='nvidia-smi unavailable' }
+    }
+    foreach ($sample in $samples) {
+        foreach ($name in 'BusyPct','DrawW','EnforcedLimitW','ClockMHz','MemoryMHz','TempC','PowerCap','ThermalSW','ThermalHW','PowerBrake') {
+            $value = [string]$sample.$name
+            $state = if ($value -match 'N/A|Not Supported|Unknown|Error' -or !$value) { 'UNKNOWN' }
+                     elseif ($value -eq 'Active') { 'WARN' } else { 'INFO' }
+            $rows += [pscustomobject]@{ Check="GPU $($sample.Index) $name"; Saved=$null; Observed=$value; Status=$state; Note='nvidia-smi snapshot' }
+        }
+    }
+    $out = Join-Path (Get-Location).Path ('VectorPerformance-' + $stamp.ToString('yyyyMMdd-HHmmss-fff') + '.json')
+    $report = [ordered]@{
+        Captured = $stamp.ToString('o')
+        Checks = $rows
+        Nvidia = $samples
+    }
+    $report | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $out -NoClobber -Encoding utf8
+    $rows | Format-Table Status,Check,Saved,Observed,Note -AutoSize -Wrap | Out-String -Width 160 | Write-Host
+    $rows | Group-Object Status | ForEach-Object { Write-Host "$($_.Name) $($_.Count)" }
+    Write-Host "Report saved to $out"
+    Write-Host 'DIFF is a difference from saved settings. UNKNOWN is an unverified reading.'
+    if ($Seconds) { & $watch -Seconds $Seconds }
+} finally {
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}

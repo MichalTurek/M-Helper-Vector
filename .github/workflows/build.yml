@@ -58,8 +58,7 @@ jobs:
       - name: Run Vector power regression tests
         shell: powershell
         run: |
-          .\tests\VectorPower.ps1 -Assembly .\M-Helper.exe
-          .\tests\Watch-VectorPower.ps1 -SelfTest
+          .\Test-VectorPerformance.ps1 -Assembly .\M-Helper.exe
 
       - name: Check the exe version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')

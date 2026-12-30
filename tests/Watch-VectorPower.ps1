@@ -4,7 +4,8 @@
 [CmdletBinding()]
 param(
     [ValidateRange(1,1800)][int]$Seconds = 90,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$Snapshot
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -24,6 +25,7 @@ $optional = [ordered]@{
     ThermalSW = 'clocks_event_reasons.sw_thermal_slowdown'
     ThermalHW = 'clocks_event_reasons.hw_thermal_slowdown'
     PowerBrake = 'clocks_event_reasons.hw_power_brake_slowdown'
+    MemoryMHz = 'clocks.current.memory'
 }
 
 function ConvertFrom-VectorSample([string]$Line, [string[]]$Columns, [string]$PowerSource) {
@@ -43,8 +45,8 @@ function ConvertFrom-VectorSample([string]$Line, [string[]]$Columns, [string]$Po
 
 if ($SelfTest) {
     $cols = @($basic.Keys) + @($optional.Keys)
-    $row = ConvertFrom-VectorSample '0, P0, 98, 159.57, 2340, 64, 170.00, Active, Not Active, Not Active, Not Active' $cols Online
-    if ($row.DrawW -ne '159.57' -or $row.EnforcedLimitW -ne '170.00' -or $row.PowerCap -ne 'Active' -or $row.AC -ne 'Online') {
+    $row = ConvertFrom-VectorSample '0, P0, 98, 159.57, 2340, 64, 170.00, Active, Not Active, Not Active, Not Active, 12000' $cols Online
+    if ($row.MemoryMHz -ne '12000' -or $row.DrawW -ne '159.57' -or $row.EnforcedLimitW -ne '170.00' -or $row.PowerCap -ne 'Active' -or $row.AC -ne 'Online') {
         throw 'Full telemetry mapping failed'
     }
     $row = ConvertFrom-VectorSample '1, P8, 2, [N/A], 210, 41' @($basic.Keys) Offline
@@ -71,8 +73,10 @@ foreach ($key in $optional.Keys) {
 }
 
 $csv = Join-Path (Get-Location).Path ('VectorPower-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.csv')
-Write-Host "Recording for $Seconds seconds to $csv"
-Write-Host 'Note the local time of FPS drops. This script does not measure FPS.'
+if (!$Snapshot) {
+    Write-Host "Recording for $Seconds seconds to $csv"
+    Write-Host 'Note the local time of FPS drops. This script does not measure FPS.'
+}
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $rows = 0
 do {
@@ -82,6 +86,7 @@ do {
     $powerSource = [System.Windows.Forms.SystemInformation]::PowerStatus.PowerLineStatus.ToString()
     foreach ($line in $lines) {
         $row = ConvertFrom-VectorSample $line $columns $powerSource
+        if ($Snapshot) { $row; continue }
         if ($rows -eq 0) {
             $row | Export-Csv -LiteralPath $csv -Encoding UTF8 -NoTypeInformation -NoClobber
         } else {
@@ -89,6 +94,7 @@ do {
         }
         $rows++
     }
+    if ($Snapshot) { return }
     $delay = 1000 - ($timer.ElapsedMilliseconds - $start)
     if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
 } while ($timer.Elapsed.TotalSeconds -lt $Seconds)

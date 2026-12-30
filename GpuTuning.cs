@@ -12,6 +12,7 @@ namespace MHelper
     internal sealed class GpuClockInfo
     {
         public string Name = "";
+        public bool HasCoreOffset, HasMemoryOffset;
         public bool Awake;            // false = GPU asleep, the numbers below are defaults (not read from the GPU)
         public bool Editable = true;  // driver allows clock offsets
         public int CoreMhz, MemMhz;   // current offsets (only valid when Awake)
@@ -263,11 +264,13 @@ namespace MHelper
                             int lo = Marshal.ReadInt32(buf, co + 16) / 1000, hi = Marshal.ReadInt32(buf, co + 20) / 1000;
                             if (dom == 0)
                             {
+                                info.HasCoreOffset = true;
                                 info.CoreMhz = d;
                                 if (hi > lo) { info.CoreMin = Math.Max(info.CoreMin, lo); info.CoreMax = Math.Min(info.CoreMax, hi); }
                             }
                             else
                             {
+                                info.HasMemoryOffset = true;
                                 info.MemMhz = d;
                                 if (hi > lo) { info.MemMin = Math.Max(info.MemMin, lo); info.MemMax = Math.Min(info.MemMax, hi); }
                             }
@@ -326,8 +329,7 @@ namespace MHelper
                     GpuClockInfo info = Read(false, out e);
                     if (info == null || !info.Awake) { error = e ?? AsleepMessage; return false; }
                     if (!info.Editable) { error = Err(NotSupported); return false; }
-                    coreMhz = Math.Max(info.CoreMin, Math.Min(info.CoreMax, coreMhz));
-                    memMhz = Math.Max(info.MemMin, Math.Min(info.MemMax, memMhz));
+                    ClampOffsets(info, ref coreMhz, ref memMhz);
 
                     IntPtr buf = Marshal.AllocHGlobal(SizeV1);
                     try
@@ -358,7 +360,26 @@ namespace MHelper
             }
         }
 
-        private static void WriteClock(IntPtr buf, int co, int domain, int mhz)
+        internal static void ClampOffsets(GpuClockInfo info, ref int coreMhz, ref int memMhz)
+        {
+            coreMhz = Math.Max(info.CoreMin, Math.Min(info.CoreMax, coreMhz));
+            memMhz = Math.Max(info.MemMin, Math.Min(info.MemMax, memMhz));
+        }
+
+        internal static string ClockArguments(int? maxMhz, out bool setLimit)
+        {
+            string args;
+            setLimit = maxMhz.HasValue && maxMhz.Value > 0;
+            if (setLimit)
+            {
+                int v = Math.Max(LimitMin, Math.Min(LimitMax, maxMhz.Value));
+                args = "-lgc 0," + v.ToString(CultureInfo.InvariantCulture);
+            }
+            else args = "-rgc";
+            return args;
+        }
+
+        internal static void WriteClock(IntPtr buf, int co, int domain, int mhz)
         {
             Marshal.WriteInt32(buf, co, domain);
             Marshal.WriteInt32(buf, co + 4, 0);            // typeId: single
@@ -380,14 +401,8 @@ namespace MHelper
                     if (!Awake(out rc)) { error = _gpu == IntPtr.Zero ? Err(rc) : AsleepMessage; return false; }
                     string exe = FindSmi();
                     if (exe == null) { error = L.T("nvidia-smi not found."); return false; }
-                    string args;
-                    bool setLimit = maxMhz.HasValue && maxMhz.Value > 0;
-                    if (setLimit)
-                    {
-                        int v = Math.Max(LimitMin, Math.Min(LimitMax, maxMhz.Value));
-                        args = "-lgc 0," + v.ToString(CultureInfo.InvariantCulture);
-                    }
-                    else args = "-rgc";
+                    bool setLimit;
+                    string args = ClockArguments(maxMhz, out setLimit);
                     var psi = new ProcessStartInfo(exe, args)
                     {
                         CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden,
