@@ -24,10 +24,10 @@ namespace MHelper
     internal sealed class OvlConfig
     {
         // Stored order (indices are part of the saved colour keys): RAM was added last, but is shown between GPU and FPS.
-        public static readonly string[] ItemNames = { "CpuUsage", "CpuTemp", "CpuPower", "GpuTemp", "GpuPower", "Vram", "Fps", "RamUsed", "RamLoad" };
-        public static readonly string[] ItemTitles = { L.T("CPU usage"), L.T("CPU temp"), L.T("CPU power"), L.T("GPU temp"), L.T("GPU power"), L.T("VRAM used"), "FPS", L.T("RAM used"), L.T("RAM load") };   // display only (OverlayForm checkboxes)
-        public const int ItemCount = 9;
-        public const int ItemFps = 6, ItemRamUsed = 7, ItemRamLoad = 8;
+        public static readonly string[] ItemNames = { "CpuUsage", "CpuTemp", "CpuPower", "GpuTemp", "GpuPower", "Vram", "Fps", "RamUsed", "RamLoad", "CpuClock", "GpuClock", "CpuPAvg", "CpuLimits" };
+        public static readonly string[] ItemTitles = { L.T("CPU usage"), L.T("CPU temp"), L.T("CPU power"), L.T("GPU temp"), L.T("GPU power"), L.T("VRAM used"), "FPS", L.T("RAM used"), L.T("RAM load"), L.T("CPU max"), L.T("GPU clock"), "P avg", "CPU limits" };   // display only (OverlayForm checkboxes)
+        public const int ItemCount = 13;
+        public const int ItemFps = 6, ItemRamUsed = 7, ItemRamLoad = 8, ItemCpuClock = 9, ItemGpuClock = 10, ItemCpuPAvg = 11, ItemCpuLimits = 12;
         public const int RowCount = 4, RowCpu = 0, RowGpu = 1, RowFps = 2, RowRam = 3;   // ColRow1..4 follow this order
 
         public bool Desk, Enabled, Hotkey, Right, PerItem, ShowApi, Pinned;
@@ -81,7 +81,7 @@ namespace MHelper
         public Color[] RowColor = new Color[RowCount];
         public Color?[] ItemColorRaw = new Color?[ItemCount];
 
-        public static int RowOf(int item) { return item < 3 ? RowCpu : (item < 6 ? RowGpu : (item == ItemFps ? RowFps : RowRam)); }
+        public static int RowOf(int item) { return item < 3 || item == ItemCpuClock || item == ItemCpuPAvg || item == ItemCpuLimits ? RowCpu : (item < 6 || item == ItemGpuClock ? RowGpu : (item == ItemFps ? RowFps : RowRam)); }
 
         public static Color DefaultRowColor(int row)
         {
@@ -289,7 +289,7 @@ namespace MHelper
                 key.Append(w).Append(',').Append(h).Append(',').Append(ox).Append(',').Append(oy).Append(',').Append(cfg.Opacity).Append(',').Append(cfg.FontKey);
                 string k = key.ToString();
                 if (k == _lastKey && Visible) return;
-                _lastKey = k;
+                _lastKey = "";
                 if (!Visible) Show();
 
                 IntPtr scr = GetDC(IntPtr.Zero), mem = IntPtr.Zero, hb = IntPtr.Zero, old = IntPtr.Zero;
@@ -301,7 +301,7 @@ namespace MHelper
                     Point dst = new Point(ox, oy), src = Point.Empty;
                     Size sz = new Size(w, h);
                     BLEND bl = new BLEND { Op = 0, Flags = 0, SrcAlpha = 255, AlphaFormat = 1 };
-                    UpdateLayeredWindow(Handle, scr, ref dst, ref sz, mem, ref src, 0, ref bl, 2);
+                    if (UpdateLayeredWindow(Handle, scr, ref dst, ref sz, mem, ref src, 0, ref bl, 2)) _lastKey = k;
                 }
                 finally
                 {
@@ -488,7 +488,7 @@ namespace MHelper
                 key.Append(w).Append(',').Append(h).Append(',').Append(cfg.Opacity).Append(',').Append(cfg.FontKey).Append(',').Append(_pinned).Append(',').Append(_pos.X).Append(',').Append(_pos.Y);
                 string k = key.ToString();
                 if (k == _lastKey && Visible) return;
-                _lastKey = k;
+                _lastKey = "";
 
                 using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb))
                 {
@@ -519,7 +519,7 @@ namespace MHelper
                         Point dst = _pos, src = Point.Empty;
                         Size sz = _size;
                         BLEND bl = new BLEND { Op = 0, Flags = 0, SrcAlpha = 255, AlphaFormat = 1 };
-                        UpdateLayeredWindow(Handle, scr, ref dst, ref sz, mem, ref src, 0, ref bl, 2);
+                        if (UpdateLayeredWindow(Handle, scr, ref dst, ref sz, mem, ref src, 0, ref bl, 2)) _lastKey = k;
                     }
                     finally
                     {
@@ -1141,7 +1141,7 @@ namespace MHelper
             _running = false;
         }
 
-        private static bool AnyGpuItem(OvlConfig c) { return c.On[3] || c.On[4] || c.On[5]; }
+        private static bool AnyGpuItem(OvlConfig c) { return c.On[3] || c.On[4] || c.On[5] || c.On[OvlConfig.ItemGpuClock]; }
 
         private void DoTick()
         {
@@ -1151,6 +1151,10 @@ namespace MHelper
                 OvlConfig c = _cfg, d = _dcfg;
                 bool gameOn = _win != null, deskOn = _desk != null;
                 _sampler.DeskGpu = deskOn && AnyGpuItem(d);
+                _sampler.WantCpuClock = (gameOn && (c.On[OvlConfig.ItemCpuClock] || c.On[OvlConfig.ItemCpuPAvg])) ||
+                    (deskOn && (d.On[OvlConfig.ItemCpuClock] || d.On[OvlConfig.ItemCpuPAvg]));
+                _sampler.WantCpuLimits = (gameOn && c.On[OvlConfig.ItemCpuLimits]) ||
+                    (deskOn && d.On[OvlConfig.ItemCpuLimits]);
                 OvlSnapshot s = _sampler.Sample();
                 int? ct = null; double? cp = null;
                 if (_cpuTempC != null && ((gameOn && c.On[1]) || (deskOn && d.On[1]))) { try { ct = _cpuTempC(); } catch { } }
@@ -1229,12 +1233,26 @@ namespace MHelper
             if (c.On[0]) Item(r1, c, 0, s.CpuPercent.HasValue ? N0(s.CpuPercent.Value) : null, "%");
             if (c.On[1]) Item(r1, c, 1, cpuTemp.HasValue ? cpuTemp.Value.ToString(CultureInfo.InvariantCulture) : null, "°C");
             if (c.On[2]) Item(r1, c, 2, cpuPower.HasValue ? N0(cpuPower.Value) : null, "W");
+            if (c.On[OvlConfig.ItemCpuClock]) Item(r1, c, OvlConfig.ItemCpuClock, s.CpuClockMHz.HasValue ? (c.On[OvlConfig.ItemCpuPAvg] && s.CpuPAvgMHz.HasValue ? "MAX " : "") + N0(s.CpuClockMHz.Value) : null, "MHz");
+            if (c.On[OvlConfig.ItemCpuPAvg]) Item(r1, c, OvlConfig.ItemCpuPAvg, s.CpuPAvgMHz.HasValue ? "P-AVG " + N0(s.CpuPAvgMHz.Value) : null, "MHz");
             AddRow(rows, r1, "CPU", c.RowColor[OvlConfig.RowCpu]);
+            if (c.On[OvlConfig.ItemCpuLimits])
+            {
+                var limits = new List<OvlSeg>();
+                if (!string.IsNullOrEmpty(s.CpuPowerLimits))
+                    limits.Add(new OvlSeg(s.CpuPowerLimits, c.ColorOf(OvlConfig.ItemCpuLimits), 1));
+                AddRow(rows, limits, "PL1/2", c.RowColor[OvlConfig.RowCpu]);
+                var reason = new List<OvlSeg>();
+                reason.Add(new OvlSeg(string.IsNullOrEmpty(s.CpuLimitReason) ? "n/a" : s.CpuLimitReason,
+                    c.ColorOf(OvlConfig.ItemCpuLimits), 1));
+                AddRow(rows, reason, "LIMIT", c.RowColor[OvlConfig.RowCpu]);
+            }
 
             List<OvlSeg> r2 = new List<OvlSeg>();
             if (c.On[3]) Item(r2, c, 3, s.GpuTempC.HasValue ? s.GpuTempC.Value.ToString(CultureInfo.InvariantCulture) : null, "°C");
             if (c.On[4]) Item(r2, c, 4, s.GpuPowerW.HasValue ? N0(s.GpuPowerW.Value) : null, "W");
             if (c.On[5]) Item(r2, c, 5, s.VramGB.HasValue ? s.VramGB.Value.ToString("0.0", CultureInfo.InvariantCulture) : null, "GB");
+            if (c.On[OvlConfig.ItemGpuClock]) Item(r2, c, OvlConfig.ItemGpuClock, s.GpuClockMHz.HasValue ? N0(s.GpuClockMHz.Value) : null, "MHz");
             // Desktop: a sleeping dGPU is not woken to be read.
             if (c.Desk && r2.Count == 0 && s.GpuAsleep && AnyGpuItem(c)) r2.Add(new OvlSeg(L.T("asleep"), Color.FromArgb(160, 166, 178), 1));
             AddRow(rows, r2, "GPU", c.RowColor[OvlConfig.RowGpu]);
@@ -1248,7 +1266,7 @@ namespace MHelper
             if (!c.Desk && c.On[OvlConfig.ItemFps])
             {
                 List<OvlSeg> r3 = new List<OvlSeg>();
-                Item(r3, c, OvlConfig.ItemFps, s.Fps.HasValue ? N0(s.Fps.Value) : null, "FPS");
+                Item(r3, c, OvlConfig.ItemFps, s.Fps.HasValue ? N0(s.Fps.Value) : (s.GamePid != 0 ? "--" : null), "FPS");
                 AddRow(rows, r3, c.ShowApi && !string.IsNullOrEmpty(s.Api) ? s.Api : "FPS", c.RowColor[OvlConfig.RowFps]);
             }
             return rows;

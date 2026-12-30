@@ -359,6 +359,224 @@ namespace MHelper.Hardware
             return true;
         }
 
+        // Clock telemetry only: Arrow Lake-HX PERF_STATUS ratio, nominal 100 MHz BCLK.
+        internal bool SupportsOverlayClock
+        {
+            get
+            {
+                if (!_isIntelCpu || _cpuName.IndexOf("Ultra", StringComparison.OrdinalIgnoreCase) < 0) return false;
+                string[] models = { "245HX", "255HX", "265HX", "275HX", "285HX" };
+                foreach (string model in models)
+                    if (_cpuName.IndexOf(model, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                return false;
+            }
+        }
+
+        [DllImport("kernel32.dll")] private static extern ushort GetActiveProcessorGroupCount();
+        [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern UIntPtr SetThreadAffinityMask(IntPtr thread, UIntPtr mask);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetSystemCpuSetInformation([Out] byte[] info, uint length,
+            out uint returnedLength, IntPtr process, uint flags);
+
+        private bool _overlayTopologyChecked;
+        private ulong _overlayPmask;
+
+        // Read Windows' CPU-set topology once. Highest EfficiencyClass = performance cores.
+        // Supported Arrow Lake-HX has one logical thread per physical core. If that is not
+        // what Windows reports, suppress the average rather than mislabeling a thread average.
+        private static ulong ReadPerformanceCoreMask()
+        {
+            uint bytes;
+            GetSystemCpuSetInformation(null, 0, out bytes, IntPtr.Zero, 0);
+            if (bytes < 20 || bytes > 1048576) return 0;
+            byte[] data = new byte[(int)bytes];
+            uint used;
+            if (!GetSystemCpuSetInformation(data, bytes, out used, IntPtr.Zero, 0) || used > bytes) return 0;
+            int min = 256, max = -1;
+            ulong bestMask = 0, seenLogical = 0;
+            var seenPhysical = new HashSet<byte>();
+            for (int offset = 0; offset < (int)used; )
+            {
+                if ((int)used - offset < 8) return 0;
+                uint size = BitConverter.ToUInt32(data, offset);
+                if (size < 8 || size > (uint)((int)used - offset)) return 0;
+                uint type = BitConverter.ToUInt32(data, offset + 4);
+                if (type == 0) // CpuSetInformation
+                {
+                    if (size < 20 || BitConverter.ToUInt16(data, offset + 12) != 0) return 0;
+                    int logical = data[offset + 14];
+                    if (logical >= 64) return 0;
+                    byte physical = data[offset + 15];
+                    ulong bit = 1UL << logical;
+                    if ((seenLogical & bit) != 0 || !seenPhysical.Add(physical)) return 0;
+                    seenLogical |= bit;
+                    int cls = data[offset + 18];
+                    min = Math.Min(min, cls);
+                    if (cls > max) { max = cls; bestMask = bit; }
+                    else if (cls == max) bestMask |= bit;
+                }
+                offset += (int)size;
+            }
+            // No hybrid classification available: do not guess from processor numbering.
+            return min < max ? bestMask : 0;
+        }
+
+        private static string OverlayWatts(double watts, bool enabled)
+        {
+            return enabled ? watts.ToString("0.#", CultureInfo.InvariantCulture) + "W" : "off";
+        }
+
+        // MSR and firmware MMIO limits are shown separately; do not infer which is enforced.
+        private string ReadOverlayPowerLimitsLocked()
+        {
+            var parts = new List<string>();
+            ulong units, raw, target;
+            if (ReadMsrLocked(MsrRaplPowerUnit, out units) && ReadMsrLocked(MsrPkgPowerLimit, out raw))
+            {
+                double unit = 1.0 / (1 << (int)(units & 0xFUL));
+                parts.Add("MSR " + OverlayWatts((raw & 0x7FFFUL) * unit, (raw & (1UL << 15)) != 0)
+                    + "/" + OverlayWatts(((raw >> 32) & 0x7FFFUL) * unit, (raw & (1UL << 47)) != 0));
+            }
+            else parts.Add("MSR n/a");
+            double m1, m2; bool en1, en2; ulong mmio; string error;
+            if (TryReadMmioPowerLimits(out m1, out en1, out m2, out en2, out mmio, out error))
+                parts.Add("MMIO " + OverlayWatts(m1, en1) + "/" + OverlayWatts(m2, en2));
+            else parts.Add("MMIO n/a");
+            if (ReadMsrLocked(MsrTemperatureTarget, out target))
+            {
+                int tcc = (int)((target >> 16) & 0xFFUL) - (int)((target >> 24) & 0x3FUL);
+                if (tcc >= 40 && tcc <= 125) parts.Add("TCC " + tcc.ToString(CultureInfo.InvariantCulture) + "C");
+            }
+            return string.Join(" | ", parts.ToArray());
+        }
+
+        private static string OverlayActiveReasons(uint flags, bool partial)
+        {
+            var names = new List<string>();
+            if ((flags & (1u << 0)) != 0) names.Add("PROCHOT");
+            if ((flags & (1u << 1)) != 0) names.Add("THERMAL");
+            if ((flags & (1u << 6)) != 0) names.Add("VR THERMAL");
+            if ((flags & (1u << 8)) != 0) names.Add("EDP");
+            if ((flags & (1u << 9)) != 0) names.Add("CORE PWR");
+            if ((flags & (1u << 10)) != 0) names.Add("PL1");
+            if ((flags & (1u << 11)) != 0) names.Add("PL2");
+            if ((flags & (1u << 12)) != 0) names.Add("TURBO RATIO");
+            if ((flags & (1u << 13)) != 0) names.Add("TURBO TRANSITION");
+            const uint known = (1u << 0) | (1u << 1) | (1u << 6) | (1u << 8) | (1u << 9)
+                | (1u << 10) | (1u << 11) | (1u << 12) | (1u << 13);
+            uint other = flags & ~known & 0xFFFFu;
+            if (other != 0) names.Add("0x" + other.ToString("X4", CultureInfo.InvariantCulture));
+            string result = names.Count == 0 ? "none sampled" : string.Join(" + ", names.ToArray());
+            return partial ? result + " (partial)" : result;
+        }
+
+        // Read-only fallback when the signed module does not permit MSR 0x64F.
+        // IA32_THERM_STATUS reports generic thermal / power flags, not PL1 vs PL2.
+        private static string OverlayThermalReasons(uint status, bool haveStatus)
+        {
+            if (!haveStatus) return "64F n/a | status n/a";
+            var names = new List<string>();
+            if ((status & 1u) != 0) names.Add("THERMAL");
+            if ((status & (1u << 2)) != 0) names.Add("PROCHOT");
+            if ((status & (1u << 10)) != 0) names.Add("POWER");
+            return "64F n/a | " + (names.Count == 0 ? "no thermal/power flag sampled" : string.Join(" + ", names.ToArray()));
+        }
+
+        // Called only on the dedicated overlay worker, never on the UI/game thread.
+        internal bool TryReadOverlayClocks(bool wantLimits, out int mhz, out int avgP,
+            out string powerLimits, out string limitReason)
+        {
+            mhz = 0;
+            avgP = 0;
+            powerLimits = null;
+            limitReason = null;
+            lock (_sync)
+            {
+                if (_disposed || !SupportsOverlayClock || GetActiveProcessorGroupCount() != 1) return false;
+                string error;
+                if (!EnsureLoadedLocked(out error)) return false;
+                ulong mask;
+                using (Process p = Process.GetCurrentProcess())
+                    mask = unchecked((ulong)p.ProcessorAffinity.ToInt64());
+                if (!_overlayTopologyChecked)
+                {
+                    _overlayTopologyChecked = true;
+                    try { _overlayPmask = ReadPerformanceCoreMask(); }
+                    catch { _overlayPmask = 0; }
+                }
+                ulong sampledP = 0;
+                int sumP = 0, countP = 0;
+                uint activeReasons = 0, thermalStatus = 0;
+                int reasonReads = 0, reasonTargets = 0;
+                bool haveThermal = false;
+                IntPtr thread = GetCurrentThread();
+                int best = 0;
+                for (int i = 0; i < IntPtr.Size * 8; i++)
+                {
+                    ulong bit = 1UL << i;
+                    bool diagnosticCore = wantLimits && (_overlayPmask == 0 ? (mask & bit) != 0 : (_overlayPmask & bit) != 0);
+                    if (diagnosticCore) reasonTargets++;
+                    if ((mask & bit) == 0) continue;
+                    UIntPtr previous = SetThreadAffinityMask(thread, new UIntPtr(bit));
+                    if (previous == UIntPtr.Zero) continue;
+                    try
+                    {
+                        ulong status;
+                        if (diagnosticCore)
+                        {
+                            ulong reason, therm;
+                            if (ReadMsrLocked(MsrPerfLimitReasons, out reason))
+                            {
+                                reasonReads++;
+                                activeReasons |= (uint)(reason & 0xFFFFUL); // current only, not sticky log
+                            }
+                            if (ReadMsrLocked(0x19C, out therm))
+                            {
+                                haveThermal = true;
+                                thermalStatus |= (uint)therm;
+                            }
+                        }
+                        if (ReadMsrLocked(0x198, out status))
+                        {
+                            int ratio = (int)((status >> 8) & 0xFFUL);
+                            if (ratio >= 4 && ratio <= 65)
+                            {
+                                int clock = ratio * 100;
+                                best = Math.Max(best, clock);
+                                if ((_overlayPmask & bit) != 0)
+                                {
+                                    sampledP |= bit;
+                                    sumP += clock;
+                                    countP++;
+                                }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (SetThreadAffinityMask(thread, previous) == UIntPtr.Zero)
+                            throw new InvalidOperationException("Could not restore overlay worker affinity.");
+                    }
+                }
+                mhz = best;
+                // Only report an average if ALL identified P-cores were read successfully.
+                if (countP > 0 && sampledP == _overlayPmask)
+                    avgP = (int)Math.Round((double)sumP / countP);
+                if (wantLimits)
+                {
+                    powerLimits = ReadOverlayPowerLimitsLocked();
+                    if (reasonReads > 0)
+                        limitReason = OverlayActiveReasons(activeReasons, reasonReads != reasonTargets);
+                    else
+                        limitReason = OverlayThermalReasons(thermalStatus, haveThermal);
+                }
+                return best > 0 || powerLimits != null || limitReason != null;
+            }
+        }
+
         private bool WriteMsrLocked(uint msr, ulong value)
         {
             return ExecuteLocked("ioctl_write_msr", new long[] { unchecked((long)msr), unchecked((long)value) }, new long[0]);

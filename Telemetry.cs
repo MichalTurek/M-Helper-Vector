@@ -14,6 +14,8 @@ namespace MHelper
     internal sealed class OvlSnapshot
     {
         public double? CpuPercent;
+        public double? CpuClockMHz, CpuPAvgMHz, GpuClockMHz;
+        public string CpuPowerLimits, CpuLimitReason;
         public int? GpuTempC;
         public double? GpuPowerW;
         public double? VramGB;
@@ -276,8 +278,61 @@ namespace MHelper
         [StructLayout(LayoutKind.Sequential)] private struct FMT { public uint status; public double v; }
         [DllImport("pdh.dll")] private static extern uint PdhGetFormattedCounterValue(IntPtr c, uint fmt, out uint type, out FMT val);
 
-        private IntPtr _q, _c, _pw;
-        private bool _pwOk;
+        private IntPtr _q, _c, _pw, _clock;
+        private bool _pwOk, _clockOk;
+        // Arrow Lake-HX: maximum sampled hardware core ratio on a background worker.
+        // 0 = unavailable; -1 = unsupported CPU (keep previous PDH behaviour).
+        private sealed class ClockSample
+        {
+            public readonly int Max, AvgP;
+            public readonly string PowerLimits, LimitReason;
+            public ClockSample(int max, int avgP, string limits = null, string reason = null)
+            { Max = max; AvgP = avgP; PowerLimits = limits; LimitReason = reason; }
+        }
+        private static readonly ClockSample NoClock = new ClockSample(0, 0);
+        private volatile ClockSample _hwClock = NoClock;
+        private volatile bool _clockWanted, _limitsWanted, _clockStop;
+        private Thread _clockWorker;
+
+        private void ClockWorker()
+        {
+            try
+            {
+                using (var controller = new MHelper.Hardware.IntelMsrController())
+                {
+                    if (!controller.SupportsOverlayClock) { _hwClock = new ClockSample(-1, 0); return; }
+                    while (!_clockStop)
+                    {
+                        if (!_clockWanted) { _hwClock = NoClock; Thread.Sleep(250); continue; }
+                        int mhz, avgP;
+                        string limits, reason;
+                        bool ok = controller.TryReadOverlayClocks(_limitsWanted, out mhz, out avgP, out limits, out reason);
+                        _hwClock = ok && _clockWanted && !_clockStop ? new ClockSample(mhz, avgP, limits, reason) : NoClock;
+                        // No busy loop if PawnIO is absent or the hardware read is refused.
+                        int intervals = ok ? 4 : 20;
+                        for (int i = 0; i < intervals && !_clockStop && _clockWanted; i++) Thread.Sleep(250);
+                    }
+                }
+            }
+            catch { _hwClock = NoClock; }
+        }
+
+        private void UpdateClockWorker(bool wantClock, bool wantLimits)
+        {
+            _limitsWanted = wantLimits;
+            _clockWanted = wantClock || wantLimits;
+            if (_clockWanted && _clockWorker == null)
+            {
+                _clockWorker = new Thread(ClockWorker) { IsBackground = true, Name = "MHelper CPU clock" };
+                _clockWorker.Start();
+            }
+        }
+
+        // Raw PDH frequency is retained only for CPU models outside the hardware path.
+        public double? ClockMHz { get; private set; }
+        public double? PAvgMHz { get; private set; }
+        public string PowerLimits { get; private set; }
+        public string LimitReason { get; private set; }
 
         /// <summary>CPU package power from Windows' built-in energy meter (RAPL, works on AMD and Intel), or null.</summary>
         public double? PowerW;
@@ -293,6 +348,7 @@ namespace MHelper
                     if (PdhAddEnglishCounterW(_q, @"\Processor Information(_Total)\% Processor Time", IntPtr.Zero, out _c) == 0)
                     {
                         _pdhOk = true;
+                        _clockOk = PdhAddEnglishCounterW(_q, @"\Processor Information(_Total)\Processor Frequency", IntPtr.Zero, out _clock) == 0;
                         _pwOk = PdhAddEnglishCounterW(_q, @"\Energy Meter(RAPL_Package0_PKG)\Power", IntPtr.Zero, out _pw) == 0;
                         PdhCollectQueryData(_q);
                     }
@@ -303,9 +359,15 @@ namespace MHelper
             GetSystemTimes(out _i0, out _k0, out _u0);
         }
 
-        public double? Read()
+        public double? Read(bool wantClock, bool wantLimits)
         {
+            UpdateClockWorker(wantClock, wantLimits);
             double? v = null;
+            ClockMHz = null;
+            PAvgMHz = null;
+            ClockSample sample = _hwClock;
+            PowerLimits = wantLimits ? sample.PowerLimits : null;
+            LimitReason = wantLimits ? sample.LimitReason : null;
             if (_pdhOk)
             {
                 try
@@ -314,12 +376,17 @@ namespace MHelper
                     uint ty; FMT f;
                     uint rc = PdhGetFormattedCounterValue(_c, 0x200, out ty, out f);
                     if (rc == 0 && (f.status == 0 || f.status == 1) && !double.IsNaN(f.v)) v = f.v;
+                    if (wantClock && sample.Max == -1 && _clockOk && PdhGetFormattedCounterValue(_clock, 0x200, out ty, out f) == 0
+                        && (f.status == 0 || f.status == 1) && f.v > 0 && f.v < 15000)
+                        ClockMHz = f.v;
                     PowerW = null;
                     if (_pwOk && PdhGetFormattedCounterValue(_pw, 0x200, out ty, out f) == 0 && (f.status == 0 || f.status == 1) && f.v > 0 && f.v < 1000000)
                         PowerW = f.v / 1000.0;   // milliwatts
                 }
                 catch { }
             }
+            if (wantClock && sample.Max > 0) ClockMHz = sample.Max;
+            if (wantClock && sample.AvgP > 0) PAvgMHz = sample.AvgP;
             long i1, k1, u1;
             GetSystemTimes(out i1, out k1, out u1);
             if (v == null)
@@ -334,6 +401,8 @@ namespace MHelper
 
         public void Close()
         {
+            _clockWanted = false;
+            _clockStop = true; // worker owns and disposes its own controller, no UI-thread join
             if (_q != IntPtr.Zero) { try { PdhCloseQuery(_q); } catch { } _q = IntPtr.Zero; }
             _pdhOk = false;
         }
@@ -356,6 +425,8 @@ namespace MHelper
         [DllImport("nvml.dll")] private static extern int nvmlShutdown();
         [DllImport("nvml.dll")] private static extern int nvmlDeviceGetHandleByIndex_v2(uint i, out IntPtr h);
         [DllImport("nvml.dll")] private static extern int nvmlDeviceGetTemperature(IntPtr h, int sensor, out uint t);
+        [DllImport("nvml.dll")] private static extern int nvmlDeviceGetClockInfo(IntPtr h, int clockType, out uint mhz);
+        public double? ClockMHz { get; private set; }
         [DllImport("nvml.dll")] private static extern int nvmlDeviceGetPowerUsage(IntPtr h, out uint mW);
         [StructLayout(LayoutKind.Sequential)] private struct NvMem { public ulong total, free, used; }
         [DllImport("nvml.dll")] private static extern int nvmlDeviceGetMemoryInfo(IntPtr h, out NvMem m);
@@ -426,7 +497,7 @@ namespace MHelper
         // Call only when the dGPU is in D0. Returns false when NVML is unavailable.
         public bool Read(out int? tempC, out double? powerW, out double? vramGB)
         {
-            tempC = null; powerW = null; vramGB = null;
+            tempC = null; powerW = null; vramGB = null; ClockMHz = null;
             try
             {
                 if (!EnsureInit()) return false;
@@ -434,7 +505,15 @@ namespace MHelper
                 if (nvmlDeviceGetTemperature(_h, 0, out t) == 0) tempC = (int)t;
                 if (nvmlDeviceGetPowerUsage(_h, out mw) == 0) powerW = mw / 1000.0;
                 if (nvmlDeviceGetMemoryInfo(_h, out m) == 0) vramGB = m.used / 1073741824.0;
-                if (tempC == null && powerW == null && vramGB == null)
+                // Graphics clock uses the same awake-device handle; old drivers can omit this export.
+                try
+                {
+                    uint mhz;
+                    if (nvmlDeviceGetClockInfo(_h, 0, out mhz) == 0 && mhz > 0 && mhz < 10000)
+                        ClockMHz = mhz;
+                }
+                catch (EntryPointNotFoundException) { }
+                if (tempC == null && powerW == null && vramGB == null && ClockMHz == null)
                 {
                     // Every query failed (driver reset / update, GPU lost): open NVML again later, the handle is stale.
                     // Only called while the card is awake (D0), so closing here does not wake it.
@@ -560,6 +639,7 @@ namespace MHelper
         private bool _started;
         private readonly uint _self = (uint)Process.GetCurrentProcess().Id;
         private bool _wantFps = true;
+        private double _nextEtwRetry;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MEMSTAT { public uint Length, Load; public ulong TotalPhys, AvailPhys, TotalPage, AvailPage, TotalVirt, AvailVirt, AvailExt; }
@@ -567,6 +647,7 @@ namespace MHelper
 
         /// <summary>Desktop overlay wants GPU values without a game in front (read only while the dGPU is awake, never wakes it).</summary>
         public bool DeskGpu;
+        public bool WantCpuClock, WantCpuLimits;
 
         public bool Started { get { return _started; } }
         public string EtwError { get { return _etw.Error; } }
@@ -591,6 +672,7 @@ namespace MHelper
             _etwId = _wantFps ? _etw.Acquire() : 0;
             _sw = Stopwatch.StartNew();
             _last = 0;
+            _nextEtwRetry = 10.0;
         }
 
         public void Stop()
@@ -641,6 +723,12 @@ namespace MHelper
             if (now - _last > 3.0) _gpuD0Since = -1;
             double dt = Math.Max(0.05, now - _last);
             _last = now;
+            if (_wantFps && _etwId == 0 && now >= _nextEtwRetry)
+            {
+                _nextEtwRetry = now + 10.0;
+                _etwId = _etw.Acquire();
+                if (_etwId != 0) _win.Clear();
+            }
             try
             {
                 MEMSTAT m = new MEMSTAT { Length = (uint)Marshal.SizeOf(typeof(MEMSTAT)) };
@@ -685,14 +773,23 @@ namespace MHelper
                 }
             }
 
+            // A missing ETW present stream must not hide all hardware telemetry in Overwatch.
+            // Only a named foreground game is accepted here; never borrow another process's FPS.
+            if (_wantFps && fg != 0 && game != fg &&
+                string.Equals(NameOf(fg), "overwatch", StringComparison.OrdinalIgnoreCase))
+            {
+                game = fg;
+                fps = 0;
+            }
+
             if (game != 0)
             {
                 s.GamePid = (int)game;
-                s.Fps = fps;
+                s.Fps = fps >= MinFps ? (double?)fps : null;
                 s.Api = _api.Get(game);
             }
 
-            if (_cpu != null) { s.CpuPercent = _cpu.Read(); s.CpuPowerW = _cpu.PowerW; }
+            if (_cpu != null) { s.CpuPercent = _cpu.Read(WantCpuClock, WantCpuLimits); s.CpuPowerW = _cpu.PowerW; s.CpuClockMHz = _cpu.ClockMHz; s.CpuPAvgMHz = _cpu.PAvgMHz; s.CpuPowerLimits = _cpu.PowerLimits; s.CpuLimitReason = _cpu.LimitReason; }
 
             // GPU: only with a game in front (the in-game overlay draws nothing for a background presenter) or for the
             // desktop overlay, and only while the dGPU is awake (D0). A18 Hybrid 12-16: the idle card wakes by itself for
@@ -711,7 +808,7 @@ namespace MHelper
             if (wantGpu && ps == 1 && (_gpu.NvmlActive || now - _gpuD0Since >= GpuAwakeHoldSec))
             {
                 int? t; double? p, v;
-                if (_gpu.Read(out t, out p, out v)) { s.GpuTempC = t; s.GpuPowerW = p; s.VramGB = v; }
+                if (_gpu.Read(out t, out p, out v)) { s.GpuTempC = t; s.GpuPowerW = p; s.VramGB = v; s.GpuClockMHz = _gpu.ClockMHz; }
             }
             else
             {

@@ -227,7 +227,7 @@ namespace MHelper
             y += c2.Height + S(10);
 
             // --- CARD 3: ITEMS + COLOURS ---
-            var c3 = CreateCard(pad, y, w, S(198), L.T("ROWS, ITEMS AND COLOURS"));
+            var c3 = CreateCard(pad, y, w, S(262), L.T("ROWS, ITEMS AND COLOURS"));
             int cellW = S(124), cellX0 = cpad + S(42);
             // Shown order CPU, GPU, RAM, FPS; stored rows are CPU, GPU, FPS, RAM (see OvlConfig).
             string[] rowNames = { "CPU", "GPU", "FPS", "RAM" };
@@ -242,11 +242,18 @@ namespace MHelper
                 _swRow[r].Click += delegate { PickRowColor(row); };
                 c3.Controls.Add(_swRow[r]);
             }
+            // The original three-column grid has no spare CPU/GPU cells. Give clocks their own row.
+            c3.Controls.Add(new Label { Text = "MHz", Font = UiFonts.Semibold85, ForeColor = TextMuted,
+                Location = new Point(cpad, S(30) + OvlConfig.RowCount * S(32) + S(5)), AutoSize = true, UseMnemonic = false });
             for (int i = 0; i < OvlConfig.ItemCount; i++)
             {
                 int row = OvlConfig.RowOf(i);
-                int col = i < 3 ? i : (i < 6 ? i - 3 : (i == OvlConfig.ItemFps ? 0 : i - OvlConfig.ItemRamUsed));
-                int cx = cellX0 + col * cellW, cy = S(30) + ShownRow(row) * S(32) + S(2);
+                bool clock = i == OvlConfig.ItemCpuClock || i == OvlConfig.ItemGpuClock || i == OvlConfig.ItemCpuPAvg;
+                int col = clock ? (i == OvlConfig.ItemCpuClock ? 0 : (i == OvlConfig.ItemGpuClock ? 1 : 2))
+                    : (i < 3 ? i : (i < 6 ? i - 3 : (i == OvlConfig.ItemFps ? 0 : i - OvlConfig.ItemRamUsed)));
+                bool diag = i == OvlConfig.ItemCpuLimits;
+                if (diag) col = 0;
+                int cx = cellX0 + col * cellW, cy = S(30) + (diag ? OvlConfig.RowCount + 1 : (clock ? OvlConfig.RowCount : ShownRow(row))) * S(32) + S(2);
                 int item = i;
                 _chkItem[i] = CreateCheck(OvlConfig.ItemTitles[i], cx, cy + S(2));
                 Size pref = _chkItem[i].PreferredSize;
@@ -265,7 +272,7 @@ namespace MHelper
             _chkApi.Checked = cfg.ShowApi;
             _chkApi.CheckedChanged += delegate { if (!_loading) Change("Ovl.ShowApi", _chkApi.Checked, null); };
             c3.Controls.Add(_chkApi);
-            _chkPerItem = CreateCheck(L.T("A different colour for each item"), cpad, S(30) + OvlConfig.RowCount * S(32) + S(4));
+            _chkPerItem = CreateCheck(L.T("A different colour for each item"), cpad, S(30) + (OvlConfig.RowCount + 2) * S(32) + S(4));
             _chkPerItem.Checked = cfg.PerItem;
             _chkPerItem.CheckedChanged += delegate
             {
@@ -455,7 +462,7 @@ namespace MHelper
                 g.FillRectangle(sky, r);
             using (var sun = new SolidBrush(Color.FromArgb(235, 240, 245))) g.FillEllipse(sun, r.Width * 2 / 3, -r.Height / 3, r.Height, r.Height);
             OvlConfig c = OvlConfig.Read(_settings, _desk);
-            var snap = new OvlSnapshot { CpuPercent = 37, GpuTempC = 68, GpuPowerW = 112, VramGB = 6.4, CpuPowerW = 54, Fps = 144, Api = "DX12", RamUsedGB = 11.8, RamPercent = 37 };
+            var snap = new OvlSnapshot { CpuPercent = 37, CpuClockMHz = 4600, CpuPAvgMHz = 3850, CpuPowerLimits = "MSR 55W/80W | MMIO 28W/65W | TCC 90C", CpuLimitReason = "PL1", GpuClockMHz = 2640, GpuTempC = 68, GpuPowerW = 112, VramGB = 6.4, CpuPowerW = 54, Fps = 144, Api = "DX12", RamUsedGB = 11.8, RamPercent = 37 };
             List<List<OvlSeg>> rows = OverlayService.Compose(c, snap, 78, 54);
             if (rows.Count == 0) return;
             using (Bitmap b = _prevPainter.Draw(rows, c, 0))
