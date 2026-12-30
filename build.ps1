@@ -10,10 +10,13 @@ if (-not (Test-Path $csc)) {
 $outExe = if ($Out) { $Out } else { Join-Path $dir "M-Helper.exe" }
 
 # The diagnostics executable is always separate, runs as the caller and is never packaged.
+# Legacy Framework csc treats /out after source files as another output.
+# Keep all source paths together after /out and the other compiler switches.
+$probeSources = @()
 if ($VectorProbe) {
     if (!$Out -or [IO.Path]::GetFileName($Out) -ne 'VectorProbe.exe') { throw 'Specify -Out <path>\VectorProbe.exe' }
-    $targetArgs = @('/target:exe', '/main:MHelper.VectorProbe', '/define:VECTOR_PROBE',
-        (Join-Path $dir 'tests\VectorProbe.cs'), (Join-Path $dir 'tests\VectorChecks.cs'))
+    $targetArgs = @('/target:exe', '/main:MHelper.VectorProbe', '/define:VECTOR_PROBE')
+    $probeSources = @((Join-Path $dir 'tests\VectorProbe.cs'), (Join-Path $dir 'tests\VectorChecks.cs'))
 } else {
     $targetArgs = @('/target:winexe', "/win32manifest:$(Join-Path $dir 'app.manifest')")
 }
@@ -42,6 +45,7 @@ $langRes = @(Get-ChildItem -Path (Join-Path $dir 'lang') -Filter '*.json' -Error
     /resource:fonts\Orbitron.ttf,MHelper.Fonts.Orbitron.ttf `
     /resource:fonts\Tomorrow-Bold.ttf,MHelper.Fonts.Tomorrow-Bold.ttf `
     $langRes `
+    $probeSources `
     "$(Join-Path $dir 'Lang.cs')" `
     "$(Join-Path $dir 'AssemblyInfo.cs')" `
     "$(Join-Path $dir 'MsiAcpi.cs')" `
