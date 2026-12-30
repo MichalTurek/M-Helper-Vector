@@ -125,13 +125,19 @@ foreach ($name in 'Eco','Balanced','Extreme','invalid') {
 
 # Use a fresh settings object, never Load(), Save(), EC, MSR or NVAPI.
 $type = $binary.GetType('MHelper.Hardware.AppSettings',$true)
-$ini = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N') + '.ini')
-$prefs = $type.GetConstructor([type[]]@([string])).Invoke([object[]]@($ini))
+# In Windows PowerShell, Join-Path can leave a PSObject inside the object[]
+# passed to ConstructorInfo.Invoke. Bind the public string constructor directly.
+$ini = [IO.Path]::Combine([IO.Path]::GetTempPath(), [guid]::NewGuid().ToString('N') + '.ini')
+$prefs = $type::new([string]$ini)
 function Assert-Everyday([string]$case) {
     $cpu = $prefs.GetIntelSnapshot()
     Assert-Vector ($cpu.Pl1Enabled -and $cpu.Pl1Watts -eq 45 -and !$cpu.Pl2Enabled -and !$cpu.TempEnabled) $case
 }
 try {
+    $privateInstance = [Reflection.BindingFlags]'Instance,NonPublic'
+    $actualPath = $type.GetField('_settingsPath',$privateInstance).GetValue($prefs)
+    Assert-Vector ($actualPath -ceq $ini) 'isolated settings path'
+    Write-Host 'PASS mode parsing and isolated settings constructor'
     $prefs.SetExtra('Cpu.TuneHeld',$true)
     Assert-Vector ($prefs.CpuTuneHeld) 'hold before explicit edit'
     $prefs.UpdateIntelPreferences($false,$true,45,$false,80,$false,85)
@@ -154,7 +160,6 @@ try {
     Assert-Vector ($prefs.GetIntelSnapshot().Pl2Enabled) 'Extreme still has PL2'
 
     # Simulate interruption during the game's CPU tuning guard.
-    $privateInstance = [Reflection.BindingFlags]'Instance,NonPublic'
     $prefs.SetExtra('Game.Active',$true)
     $pending = $type.GetField('_intelApplyPending',$privateInstance)
     $pending.SetValue($prefs,$true)
@@ -171,17 +176,18 @@ try {
     Write-Host 'PASS mode, Game Mode and crash recovery'
 
     $gpu = $binary.GetType('MHelper.GpuTuning',$true).GetMethod('HasSavedWork')
-    Assert-Vector (!$gpu.Invoke($null,@($prefs))) 'nothing pending on fresh GPU settings'
+    $gpuArgs = [object[]]@($prefs.PSObject.BaseObject)
+    Assert-Vector (!$gpu.Invoke($null,$gpuArgs)) 'nothing pending on fresh GPU settings'
     $prefs.SetExtra('Gpu.Enabled',$true)
-    Assert-Vector ($gpu.Invoke($null,@($prefs))) 'enabled GPU tuning'
+    Assert-Vector ($gpu.Invoke($null,$gpuArgs)) 'enabled GPU tuning'
     $prefs.SetExtra('Gpu.Enabled',$false)
     $prefs.SetExtra('Gpu.LimitActive',$true)
     $prefs.SetExtra('Gpu.LimitMhz',2400)
-    Assert-Vector (!$gpu.Invoke($null,@($prefs))) 'disabled tuning with saved clock'
+    Assert-Vector (!$gpu.Invoke($null,$gpuArgs)) 'disabled tuning with saved clock'
     $prefs.SetExtra('Gpu.LimitMhz',0)
-    Assert-Vector ($gpu.Invoke($null,@($prefs))) 'retain deferred GPU reset'
+    Assert-Vector ($gpu.Invoke($null,$gpuArgs)) 'retain deferred GPU reset'
     $prefs.SetExtra('Gpu.LimitActive',$false)
-    Assert-Vector (!$gpu.Invoke($null,@($prefs))) 'no retry after reset'
+    Assert-Vector (!$gpu.Invoke($null,$gpuArgs)) 'no retry after reset'
     Write-Host 'PASS deferred GPU settings'
 } finally {
     $prefs.Dispose()
