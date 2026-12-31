@@ -16,9 +16,33 @@ namespace MHelper.Hardware
 {
     public enum WindowsPowerMode
     {
+        Unknown = -1,
         BestPowerEfficiency = 0,
         Balanced = 1,
         BestPerformance = 2
+    }
+
+    internal sealed class WindowsPowerReading
+    {
+        internal bool? OnAc, EnergySaver;
+        internal WindowsPowerMode Configured = WindowsPowerMode.Unknown;
+        internal WindowsPowerMode Effective = WindowsPowerMode.Unknown;
+
+        internal WindowsPowerMode Highlight
+        {
+            get { return Configured == WindowsPowerMode.Unknown ? Effective : Configured; }
+        }
+
+        internal bool Different
+        {
+            get { return Configured != WindowsPowerMode.Unknown && Effective != WindowsPowerMode.Unknown && Configured != Effective; }
+        }
+
+        internal bool Confirmed(WindowsPowerMode requested, bool? source)
+        {
+            return source.HasValue && source == OnAc && requested != WindowsPowerMode.Unknown &&
+                Configured == requested && Effective == requested;
+        }
     }
 
     public enum CpuBoostMode
@@ -132,6 +156,9 @@ namespace MHelper.Hardware
         private readonly string _settingsPath;
         private readonly Dictionary<string, int> _msiServiceOriginalStart = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         // Namespaced feature settings ("Area.Key", e.g. "Gpu.CoreMhz", "Ovl.Row1Color"): kept as text, written back as-is.
+#if VECTOR_PROBE
+        internal bool LoadedForProbe { get { return _loadedFromFile; } }
+#endif
         private bool _loadedFromFile;   // false = no ini yet, or it could not be read (then these are only defaults)
         private readonly SortedDictionary<string, string> _extra = new SortedDictionary<string, string>(StringComparer.Ordinal);
         private UiCategorySettings _categories = new UiCategorySettings();
@@ -252,6 +279,14 @@ namespace MHelper.Hardware
             get { lock (_gate) return _crashGuardTriggered; }
         }
 
+        private const string KeyCpuTuneHeld = "Cpu.TuneHeld";
+
+        /// <summary>
+        /// The PC crashed right after CPU tuning: nothing sends it by itself any more (auto-apply, a mode change with
+        /// per-mode settings, Game mode) until the user presses Apply in Fans + Power. Kept across restarts.
+        /// </summary>
+        public bool CpuTuneHeld { get { return GetExtraBool(KeyCpuTuneHeld, false); } }
+
         public RyzenSnapshotSettings GetSnapshot()
         {
             lock (_gate)
@@ -282,6 +317,7 @@ namespace MHelper.Hardware
                 _ryzenTempEnabled = tempEn;
                 _ryzenTempLimitC = temp;
                 if (_ryzenAutoApplyOnStartup) _crashGuardTriggered = false;
+                _extra.Remove(KeyCpuTuneHeld);
             }
         }
 
@@ -319,6 +355,7 @@ namespace MHelper.Hardware
                 _intelTempEnabled = tempEn;
                 _intelTempLimitC = Math.Max(IntelMsrController.MinTempC, Math.Min(IntelMsrController.MaxTempC, temp));
                 if (_intelAutoApplyOnStartup) _intelCrashGuardTriggered = false;
+                _extra.Remove(KeyCpuTuneHeld);
             }
         }
 
@@ -1046,6 +1083,7 @@ namespace MHelper.Hardware
                     s._crashGuardTriggered = true;
                     s._ryzenApplyPending = false;
                     s._ryzenAutoApplyOnStartup = false;
+                    s._extra[KeyCpuTuneHeld] = "True";
                     needsGuardSave = true;
                 }
                 if (s._intelApplyPending)
@@ -1053,6 +1091,7 @@ namespace MHelper.Hardware
                     s._intelCrashGuardTriggered = true;
                     s._intelApplyPending = false;
                     s._intelAutoApplyOnStartup = false;
+                    s._extra[KeyCpuTuneHeld] = "True";
                     needsGuardSave = true;
                 }
                 if (needsGuardSave)
@@ -1406,11 +1445,57 @@ namespace MHelper.Hardware
             return res;
         }
 
+        private const string KeyIntelBaseline = "Intel.Baseline";
+
+        /// <summary>Gives the controller the laptop's own limits saved by an earlier run (they outlive M-Helper until a restart).</summary>
+        private void LoadIntelBaseline(IntelMsrController intel)
+        {
+            if (intel.Baseline == null) intel.Baseline = IntelBaseline.Parse(GetExtra(KeyIntelBaseline));
+        }
+
+        private bool NoteIntelBaseline(IntelMsrController intel)
+        {
+            string text = intel.Baseline.ToString();
+            if (GetExtra(KeyIntelBaseline) == text) return false;
+            SetExtra(KeyIntelBaseline, text);
+            return true;
+        }
+
+        /// <summary>A limit M-Helper wrote may still be in the CPU: an apply without it puts the laptop's own back.</summary>
+        internal bool IntelHasOurs(IntelMsrController intel)
+        {
+            if (intel == null) return false;
+            LoadIntelBaseline(intel);
+            return intel.Baseline.AnyOurs;
+        }
+
+        /// <summary>
+        /// Sends exactly the live Intel settings: what is ticked is applied, what isn't goes back to the laptop's own value.
+        /// Nothing ticked and nothing of ours left: does nothing. guard = false only when M-Helper quits (nothing would clear
+        /// the crash marker any more; these values ran before).
+        /// </summary>
+        internal void ApplyIntelSettings(IntelMsrController intel, bool guard)
+        {
+            IntelSnapshotSettings i = GetIntelSnapshot();
+            // It crashed the PC: not sent again until the user presses Apply.
+            if (CpuTuneHeld) i.Pl1Enabled = i.Pl2Enabled = i.TempEnabled = i.UvEnabled = false;
+            if (!i.Pl1Enabled && !i.Pl2Enabled && !i.TempEnabled && !i.UvEnabled && !IntelHasOurs(intel)) return;
+            int? pl1 = i.Pl1Enabled ? (int?)i.Pl1Watts : null, pl2 = i.Pl2Enabled ? (int?)i.Pl2Watts : null;
+            int? temp = i.TempEnabled ? (int?)i.TempLimitC : null;
+            int? uv = i.UvEnabled ? (int?)i.UvMv : null, uvCache = i.UvEnabled ? (int?)i.UvCacheMv : null;
+            if (guard) { ApplyIntelWithCrashGuard(intel, pl1, pl2, temp, uv, uvCache); return; }
+            LoadIntelBaseline(intel);
+            intel.ApplyTuning(pl1, pl2, temp, uv, uvCache);
+            string err;
+            if (NoteIntelBaseline(intel)) Save(out err);
+        }
+
         public IntelApplyResult ApplyIntelWithCrashGuard(IntelMsrController intel, int? pl1, int? pl2, int? temp, int? uvMv = null, int? uvCacheMv = null)
         {
             if (intel == null)
                 return new IntelApplyResult { Ok = false, Summary = L.T("Intel MSR controller unavailable.") };
 
+            LoadIntelBaseline(intel);
             string saveErr;
             bool wasPending;
             lock (_gate)
@@ -1435,6 +1520,8 @@ namespace MHelper.Hardware
 
             lock (_gate)
             {
+                string saveBaseErr;
+                if (NoteIntelBaseline(intel)) SaveLocked(out saveBaseErr);
                 // Disarm only when nothing reached the hardware; a partial apply stays guarded. An earlier
                 // apply's pending flag stays (the re-armed timer clears it when it fires).
                 if (!res.Ok && !res.AnythingApplied && !wasPending && _guardedApplies == 1)
@@ -1515,6 +1602,86 @@ namespace MHelper.Hardware
         }
     }
 
+    // Optional Windows 11 24H2+ switch, independent of MSI profiles. UI thread only.
+    internal static class WindowsSaver
+    {
+        internal const string Key = "Auto.WindowsSaver";
+        private static bool? lastAc;
+        internal static int Error { get; private set; }
+
+        internal static bool Supported
+        {
+            get
+            {
+                try
+                {
+                    int build;
+                    return int.TryParse(Registry.GetValue(
+                        @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                        "CurrentBuildNumber", "") as string, out build) && build >= 26100;
+                }
+                catch { return false; }
+            }
+        }
+
+        // Separate from the legacy battery flag, which can stay zero on AC.
+        internal static bool? ReadSwitch()
+        {
+            try
+            {
+                object raw = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power",
+                    "EnergySaverState", null);
+                if (raw is int) return Decode((int)raw);
+            }
+            catch { }
+            return null;
+        }
+
+        internal static bool? Decode(int value)
+        {
+            if (value == 1) return true;
+            if (value == 2) return false;
+            return null;
+        }
+
+        // Same undocumented WNF request used by G-Helper (app/Mode/PowerNative.cs).
+        // Request only. Never edit registry values, policies or power plans.
+        [DllImport("ntdll.dll")]
+        private static extern int RtlPublishWnfStateData(ulong name, IntPtr type,
+            ref int data, uint length, IntPtr scope);
+
+        private static int Publish(int value)
+        {
+            try
+            {
+                return RtlPublishWnfStateData(0x41C6013DA3BC3075UL, IntPtr.Zero,
+                    ref value, 4, IntPtr.Zero);
+            }
+            catch (EntryPointNotFoundException) { return 127; }
+        }
+
+        internal static int Transition(bool enabled, bool? ac, ref bool? previous, Func<int, int> send)
+        {
+            if (!enabled) { previous = null; return 0; }
+            if (!ac.HasValue || ac == previous) return 0;
+            previous = ac; // Never fight a manual change or loop on our own status notifications.
+            return send(ac.Value ? 2 : 1);
+        }
+
+        internal static void Sync(AppSettings settings)
+        {
+            if (!settings.GetExtraBool(Key, false) || !settings.GetCategories().ShowWindowsPower)
+            {
+                Error = Transition(false, null, ref lastAc, Publish);
+                return;
+            }
+            bool? ac = SystemTuning.ReadWindowsPower().OnAc;
+            if (!ac.HasValue || ac == lastAc) return;
+            if (!Supported) { Error = 50; return; }
+            Error = Transition(true, ac, ref lastAc, Publish);
+        }
+    }
+
     public static class SystemTuning
     {
         private static readonly Guid OverlayEfficiency = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a");
@@ -1542,6 +1709,28 @@ namespace MHelper.Hardware
             "OmApSvcBroker"
         };
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SystemPowerStatus
+        {
+            public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+            public uint BatteryLifeTime, BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerGetUserConfiguredACPowerMode(out Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerGetUserConfiguredDCPowerMode(out Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerSetUserConfiguredDCPowerMode(ref Guid mode);
+
         [DllImport("powrprof.dll")]
         private static extern uint PowerGetEffectiveOverlayScheme(out Guid effectiveOverlayGuid);
 
@@ -1566,34 +1755,84 @@ namespace MHelper.Hardware
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr hMem);
 
+        internal static WindowsPowerMode DecodeWindowsMode(Guid mode)
+        {
+            if (mode == OverlayEfficiency) return WindowsPowerMode.BestPowerEfficiency;
+            if (mode == OverlayBalanced) return WindowsPowerMode.Balanced;
+            if (mode == OverlayPerformance) return WindowsPowerMode.BestPerformance;
+            return WindowsPowerMode.Unknown;
+        }
+
         public static WindowsPowerMode GetWindowsPowerMode()
         {
             try
             {
                 Guid g;
-                if (PowerGetEffectiveOverlayScheme(out g) == 0)
-                {
-                    if (g == OverlayEfficiency) return WindowsPowerMode.BestPowerEfficiency;
-                    if (g == OverlayPerformance) return WindowsPowerMode.BestPerformance;
-                }
+                if (PowerGetEffectiveOverlayScheme(out g) == 0) return DecodeWindowsMode(g);
             }
-            catch { }
-            return WindowsPowerMode.Balanced;
+            catch (EntryPointNotFoundException) { }
+            return WindowsPowerMode.Unknown;
+        }
+
+        internal static WindowsPowerReading ReadWindowsPower()
+        {
+            var reading = new WindowsPowerReading();
+            SystemPowerStatus status;
+            if (GetSystemPowerStatus(out status))
+            {
+                if (status.ACLineStatus <= 1) reading.OnAc = status.ACLineStatus == 1;
+                if (status.SystemStatusFlag <= 1) reading.EnergySaver = status.SystemStatusFlag == 1;
+            }
+            if (reading.OnAc.HasValue)
+            {
+                try
+                {
+                    Guid g;
+                    uint error = reading.OnAc.Value ? PowerGetUserConfiguredACPowerMode(out g)
+                                                    : PowerGetUserConfiguredDCPowerMode(out g);
+                    if (error == 0) reading.Configured = DecodeWindowsMode(g);
+                }
+                catch (EntryPointNotFoundException) { } // Older Windows exposes only the active overlay.
+            }
+            reading.Effective = GetWindowsPowerMode();
+            return reading;
+        }
+
+        internal delegate uint ModeWriter(ref Guid mode);
+
+        internal static uint RequestWindowsPowerMode(WindowsPowerMode mode, bool? onAc)
+        {
+            // Resolve optional native exports inside the guarded calls, including on Windows 10.
+            return WritePowerPreference(mode, onAc,
+                delegate(ref Guid g) { return PowerSetUserConfiguredACPowerMode(ref g); },
+                delegate(ref Guid g) { return PowerSetUserConfiguredDCPowerMode(ref g); },
+                delegate(Guid g) { return PowerSetActiveOverlayScheme(g); });
+        }
+
+        internal static uint WritePowerPreference(WindowsPowerMode mode, bool? onAc,
+            ModeWriter ac, ModeWriter dc, Func<Guid, uint> legacy)
+        {
+            if (!onAc.HasValue) return 87; // Never guess which preference to change.
+            Guid g;
+            switch (mode)
+            {
+                case WindowsPowerMode.BestPowerEfficiency: g = OverlayEfficiency; break;
+                case WindowsPowerMode.Balanced: g = OverlayBalanced; break;
+                case WindowsPowerMode.BestPerformance: g = OverlayPerformance; break;
+                default: return 87;
+            }
+            try
+            {
+                try { return onAc.Value ? ac(ref g) : dc(ref g); }
+                catch (EntryPointNotFoundException) { return legacy(g); }
+            }
+            catch (EntryPointNotFoundException) { return 127; }
         }
 
         public static bool SetWindowsPowerMode(WindowsPowerMode mode)
         {
-            try
-            {
-                Guid g = mode == WindowsPowerMode.BestPowerEfficiency ? OverlayEfficiency
-                    : mode == WindowsPowerMode.BestPerformance ? OverlayPerformance
-                    : OverlayBalanced;
-                return PowerSetActiveOverlayScheme(g) == 0;
-            }
-            catch
-            {
-                return false;
-            }
+            bool? source = ReadWindowsPower().OnAc;
+            return RequestWindowsPowerMode(mode, source) == 0 && ReadWindowsPower().Confirmed(mode, source);
         }
 
         public static CpuBoostMode GetCpuBoostMode()

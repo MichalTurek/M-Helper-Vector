@@ -60,6 +60,12 @@ namespace MHelper
         private Button _btnBoostOff, _btnBoostEff, _btnBoostAgg;
         private Button _btnPwrEff, _btnPwrBal, _btnPwrPerf;
         private Label _lblWinPowerStatus;
+        private Label _lblWindowsModes, _lblSaver;
+        private CheckBox _autoSaver;
+        private System.Windows.Forms.Timer _powerTimer;
+        private WindowsPowerMode _requestedMode = WindowsPowerMode.Unknown;
+        private bool? _requestedAc;
+        private uint _powerError;
 
         // Fan curves & manual sliders (unused if ShowCustomFanCurves == false)
         private readonly NumericUpDown[] _cpuNum = new NumericUpDown[7];
@@ -189,6 +195,7 @@ namespace MHelper
                 _intelLiveTimer = null;
             }
             if (_presetMenu != null) _presetMenu.Dispose();
+            if (_powerTimer != null) _powerTimer.Dispose();
             _toolTip.Dispose();
             base.OnFormClosed(e);
         }
@@ -575,7 +582,7 @@ namespace MHelper
             // --- CARD 2: WINDOWS POWER & CPU BOOST ---
             if (_cats.ShowWindowsPower)
             {
-                int winCardH = _cats.ShowRyzenTuning ? S(116) : S(138);
+                int winCardH = _cats.ShowRyzenTuning ? S(193) : S(215);
                 var cardWin = CreateCard(pad - 1, y, w, winCardH, L.T("WINDOWS POWER MODE & CPU TURBO BOOST"));
                 int bw3 = (w - cpad * 2 - gap * 2) / 3;
                 var lblB = new Label { Text = L.T("CPU Turbo Boost:"), ForeColor = TextMuted, Font = UiFonts.Regular83, Location = new Point(cpad, S(27)), AutoSize = true, UseMnemonic = false };
@@ -595,6 +602,50 @@ namespace MHelper
 
                 cardWin.Controls.AddRange(new Control[] { lblB, _btnBoostOff, _btnBoostEff, _btnBoostAgg, _btnPwrEff, _btnPwrBal, _btnPwrPerf });
 
+                _lblWindowsModes = new Label
+                {
+                    Font = UiFonts.Regular80,
+                    ForeColor = TextMuted,
+                    Location = new Point(cpad, S(110)),
+                    Size = new Size(w - cpad * 2, S(36)),
+                    AutoEllipsis = true,
+                    UseMnemonic = false
+                };
+                cardWin.Controls.Add(_lblWindowsModes);
+                _autoSaver = new CheckBox
+                {
+                    Location = new Point(cpad, S(145)), Size = new Size(w - cpad * 2, S(22)),
+                    Text = L.T("Energy saver on battery, off when plugged in (experimental)"),
+                    ForeColor = TextPrimary, UseMnemonic = false, Font = UiFonts.Regular80,
+                    Checked = _settings.GetExtraBool(WindowsSaver.Key, false),
+                    Enabled = WindowsSaver.Supported || _settings.GetExtraBool(WindowsSaver.Key, false)
+                };
+                _lblSaver = new Label
+                {
+                    Location = new Point(cpad, S(169)), Size = new Size(w - cpad * 2, S(18)),
+                    Font = UiFonts.Regular80, UseMnemonic = false, AutoEllipsis = true
+                };
+                _autoSaver.Click += delegate
+                {
+                    string old = _settings.GetExtra(WindowsSaver.Key);
+                    bool requested = _autoSaver.Checked;
+                    _settings.SetExtra(WindowsSaver.Key, requested);
+                    string error = "";
+                    if (_settings.GetExtraBool(WindowsSaver.Key, !requested) != requested || !_settings.Save(out error))
+                    {
+                        _settings.SetExtra(WindowsSaver.Key, old);
+                        _autoSaver.Checked = !requested;
+                        MessageBox.Show(this, L.T("Could not save the energy saver rule.") + " " + error, "M-Helper");
+                        return;
+                    }
+                    WindowsSaver.Sync(_settings);
+                    RefreshPowerModes();
+                };
+                cardWin.Controls.AddRange(new Control[] { _autoSaver, _lblSaver });
+                _powerTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+                _powerTimer.Tick += delegate { if (Visible) RefreshPowerModes(); };
+                _powerTimer.Start();
+
                 if (!_cats.ShowRyzenTuning)
                 {
                     _lblWinPowerStatus = new Label
@@ -602,7 +653,7 @@ namespace MHelper
                         Text = "",
                         Font = UiFonts.Regular80,
                         ForeColor = TextMuted,
-                        Location = new Point(cpad, S(110)),
+                        Location = new Point(cpad, S(188)),
                         Size = new Size(w - cpad * 2, S(18)),
                         UseMnemonic = false
                     };
@@ -958,9 +1009,10 @@ namespace MHelper
 
         private void ApplyWinPower(WindowsPowerMode mode)
         {
-            bool ok = SystemTuning.SetWindowsPowerMode(mode);
-            SetWinPowerFeedback(ok ? L.F("Windows Power Mode set to {0}.", PowerModeName(mode)) : L.T("Failed to set Windows Power Mode."), ok);
-            RefreshWinPower();
+            _requestedAc = SystemTuning.ReadWindowsPower().OnAc;
+            _requestedMode = mode;
+            _powerError = SystemTuning.RequestWindowsPowerMode(mode, _requestedAc);
+            RefreshPowerModes();
         }
 
         // Display names for the enum values (English = the enum name, as before).
@@ -981,10 +1033,10 @@ namespace MHelper
         {
             switch (mode)
             {
-                case WindowsPowerMode.BestPowerEfficiency: return L.T("BestPowerEfficiency");
+                case WindowsPowerMode.BestPowerEfficiency: return L.T("Best Efficiency");
                 case WindowsPowerMode.Balanced: return L.T("Balanced");
-                case WindowsPowerMode.BestPerformance: return L.T("BestPerformance");
-                default: return mode.ToString();
+                case WindowsPowerMode.BestPerformance: return L.T("Best Performance");
+                default: return "?";
             }
         }
 
@@ -1265,7 +1317,7 @@ namespace MHelper
             }
             else
             {
-                SetAppliedMessage(res.Summary, enableAuto);
+                SetAppliedMessage(res.Summary, enableAuto, anyOn);
             }
         }
 
@@ -1274,8 +1326,17 @@ namespace MHelper
             if (_chkCo == null) return;
 
             bool uvChecked = _chkUv != null && _chkUv.Checked;
-            if (!_chkCo.Checked && !_chkTdp.Checked && !_chkTemp.Checked && !uvChecked)
+            bool anyOn = _chkCo.Checked || _chkTdp.Checked || _chkTemp.Checked || uvChecked;
+            bool hasOurs = _settings.IntelHasOurs(_intel);   // something M-Helper set may still be in the CPU
+            // A box that was on and is now off, but the laptop's own value isn't known (set by an older version of M-Helper).
+            IntelSnapshotSettings before = _settings.GetIntelSnapshot();
+            bool unsure = (before.Pl1Enabled && !_chkCo.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Pl1))
+                || (before.Pl2Enabled && !_chkTdp.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Pl2))
+                || (before.TempEnabled && !_chkTemp.Checked && !_intel.Baseline.KnowsStock(IntelBaseline.Temp))
+                || (before.UvEnabled && before.UvMv != 0 && !uvChecked && !_intel.Baseline.KnowsStock(IntelBaseline.UvCore));
+            if (!anyOn && !hasOurs)
             {
+                _intelWantPl1 = _intelWantPl2 = _intelWantTemp = null;
                 if (!_chkAutoApply.Checked)
                 {
                     _settings.UpdateIntelPreferences(false, false, _sldCo.Value, false, _sldTdp.Value, false, _sldTemp.Value);
@@ -1283,7 +1344,9 @@ namespace MHelper
                     string disErr;
                     if (_settings.Save(out disErr))
                     {
-                        _lblRyzenResult.Text = L.T("Auto-apply disabled; check PL1, PL2, or Temp to apply Intel limits.");
+                        _lblRyzenResult.Text = unsure
+                            ? L.T("Unticked limits may stay on until you restart Windows.")
+                            : L.T("Auto-apply disabled; check PL1, PL2, or Temp to apply Intel limits.");
                         _lblRyzenResult.ForeColor = TextMuted;
                     }
                     else
@@ -1336,8 +1399,8 @@ namespace MHelper
                 _intelWantPl2 = res.EffectivePl2W;
             }
 
-            bool enableAuto = _chkAutoApply.Checked && usable;
-            if (_chkAutoApply.Checked && !usable)
+            bool enableAuto = _chkAutoApply.Checked && usable && anyOn;
+            if (_chkAutoApply.Checked && !enableAuto)
             {
                 _loading = true;
                 _chkAutoApply.Checked = false;
@@ -1366,7 +1429,15 @@ namespace MHelper
             }
             else
             {
-                SetAppliedMessage(res.PartlyApplied ? res.AppliedText : res.Summary, enableAuto);
+                unsure |= res.NotPutBack;
+                if (res.Summary.Length > 0) SetAppliedMessage(res.PartlyApplied ? res.AppliedText : res.Summary, enableAuto, anyOn);
+                else if (unsure) _lblRyzenResult.Text = "";
+                else SetAppliedMessage(L.T("the laptop's own limits"), enableAuto, anyOn);   // ours were already gone
+                if (unsure)
+                {
+                    _lblRyzenResult.Text = (_lblRyzenResult.Text + " " + L.T("Unticked limits may stay on until you restart Windows.")).Trim();
+                    _lblRyzenResult.ForeColor = AccentAmber;
+                }
                 if (res.PartlyApplied) _lblRyzenResult.Text += " " + res.RefusedText;
                 if (res.UndervoltBlocked || res.PartlyApplied) _lblRyzenResult.ForeColor = AccentAmber;
             }
@@ -1399,11 +1470,14 @@ namespace MHelper
             return L.F("Something changed your limits again ({0}). Close other tuning apps (ThrottleStop, XTU) or check the laptop's power mode, then Apply again.", string.Join(", ", parts.ToArray()));
         }
 
-        private void SetAppliedMessage(string summary, bool autoApply)
+        // anyOn: something is ticked, so there is something to keep after a reboot.
+        private void SetAppliedMessage(string summary, bool autoApply, bool anyOn)
         {
             string tail;
             Color color = AccentGreen;
-            if (!autoApply)
+            if (!anyOn)
+                tail = "";
+            else if (!autoApply)
                 tail = L.T("Not kept after a reboot (tick Auto-apply to keep it).");
             else if (StartupTask.IsEnabled())
                 tail = L.T("Kept after reboot and sleep (60 s safety check).");
@@ -1412,7 +1486,7 @@ namespace MHelper
                 tail = L.T("To keep it after a reboot, turn on Run on Startup in the main window.");
                 color = AccentAmber;
             }
-            _lblRyzenResult.Text = L.F("Applied: {0}. {1}", summary, tail);
+            _lblRyzenResult.Text = L.F("Applied: {0}. {1}", summary, tail).TrimEnd();
             _lblRyzenResult.ForeColor = color;
         }
 
@@ -1503,7 +1577,51 @@ namespace MHelper
             StyleButton(_btnBoostEff, b == CpuBoostMode.EfficientEnabled || b == CpuBoostMode.EfficientAggressive, AccentBlue);
             StyleButton(_btnBoostAgg, b == CpuBoostMode.Aggressive || b == CpuBoostMode.Enabled, AccentRed);
 
-            WindowsPowerMode p = SystemTuning.GetWindowsPowerMode();
+            RefreshPowerModes();
+        }
+
+        private void RefreshPowerModes()
+        {
+            var state = SystemTuning.ReadWindowsPower();
+            if (_requestedAc != state.OnAc || state.Confirmed(_requestedMode, _requestedAc))
+            {
+                _requestedMode = WindowsPowerMode.Unknown;
+                _powerError = 0;
+            }
+
+            string source = state.OnAc.HasValue ? (state.OnAc.Value ? "AC" : "DC") : "?";
+            string summary = L.F("{0} | Selected {1} | Active {2}", source,
+                PowerModeName(state.Configured), PowerModeName(state.Effective));
+            string note = "";
+            if (!state.OnAc.HasValue) note = L.T("Unknown power source. Cannot select a mode.");
+            else if (_powerError != 0) note = L.F("Windows rejected the change (error {0}).", _powerError);
+            else if (_requestedMode != WindowsPowerMode.Unknown && state.Highlight != _requestedMode)
+                note = L.F("Windows has not confirmed {0}.", PowerModeName(_requestedMode));
+            else if (state.Different) note = L.T("Windows is using a different mode.");
+            else if (state.Configured == WindowsPowerMode.Unknown) note = L.T("Saved mode unavailable.");
+            else if (state.Effective == WindowsPowerMode.Unknown) note = L.T("Active mode unavailable.");
+            bool? saver = WindowsSaver.ReadSwitch();
+            string switchText = !saver.HasValue ? "?" : saver.Value ? L.T("On") : L.T("Off");
+            string saverInfo = L.F("Energy saver switch {0}", switchText);
+            bool warn = false;
+            if (!_autoSaver.Enabled) saverInfo = L.T("Requires Windows 11 24H2 or later.");
+            else if (_autoSaver.Checked && WindowsSaver.Error != 0)
+            {
+                saverInfo += " | " + L.F("Switch error {0}", WindowsSaver.Error);
+                warn = true;
+            }
+            else if (_autoSaver.Checked && (!state.OnAc.HasValue || saver != !state.OnAc.Value))
+            {
+                saverInfo += " | " + L.T("Automatic setting unconfirmed.");
+                warn = true;
+            }
+            if (state.EnergySaver == true && saver != true) saverInfo += " | " + L.T("Energy saver is on.");
+            _lblSaver.Text = saverInfo;
+            _lblSaver.ForeColor = warn || (saver == true && state.OnAc == true) ? AccentAmber : TextMuted;
+            _lblWindowsModes.Text = note.Length == 0 ? summary : summary + Environment.NewLine + note;
+            _lblWindowsModes.ForeColor = note.Length == 0 ? TextPrimary : AccentAmber;
+
+            WindowsPowerMode p = state.Highlight;
             StyleButton(_btnPwrEff, p == WindowsPowerMode.BestPowerEfficiency, AccentGreen);
             StyleButton(_btnPwrBal, p == WindowsPowerMode.Balanced, AccentBlue);
             StyleButton(_btnPwrPerf, p == WindowsPowerMode.BestPerformance, AccentRed);

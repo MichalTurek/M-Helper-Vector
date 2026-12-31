@@ -12,6 +12,7 @@ namespace MHelper
     internal sealed class GpuClockInfo
     {
         public string Name = "";
+        public bool HasCoreOffset, HasMemoryOffset;
         public bool Awake;            // false = GPU asleep, the numbers below are defaults (not read from the GPU)
         public bool Editable = true;  // driver allows clock offsets
         public int CoreMhz, MemMhz;   // current offsets (only valid when Awake)
@@ -55,6 +56,20 @@ namespace MHelper
         // that) or one of its scans is running. Read-only contract with the lab:
         //   %ProgramData%\GpuCurveLab\gpu-curve.txt  lines "mv=", "mhz=" (mv > 0 = a lab curve is applied)
         //   mutex Global\GpuCurveLab.Scan             held while a scan runs
+        internal static bool TryCurveMarker(string text, out int mv, out int mhz)
+        {
+            mv = mhz = 0;
+            foreach (string line in text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                int i = line.IndexOf('=');
+                if (i <= 0) continue;
+                string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
+                if (k == "mv") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mv);
+                else if (k == "mhz") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mhz);
+            }
+            return mv > 0;
+        }
+
         public static bool CurveLabInUse(out string detail)
         {
             detail = null;
@@ -93,16 +108,8 @@ namespace MHelper
                     catch (IOException) { if (attempt >= 4) break; System.Threading.Thread.Sleep(50); }
                 }
                 if (text == null) { detail = L.T("GPU Curve Lab is saving its settings."); return true; }
-                int mv = 0, mhz = 0;
-                foreach (string line in text.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries))
-                {
-                    int i = line.IndexOf('=');
-                    if (i <= 0) continue;
-                    string k = line.Substring(0, i).Trim(), v = line.Substring(i + 1).Trim();
-                    if (k == "mv") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mv);
-                    else if (k == "mhz") int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out mhz);
-                }
-                if (mv <= 0) return false;
+                int mv, mhz;
+                if (!TryCurveMarker(text, out mv, out mhz)) return false;
                 detail = L.F("GPU Curve Lab has a curve applied ({0} MHz at {1} mV). Press \"Reset to stock\" there to use M-Helper's GPU tuning again.", mhz, mv);
                 return true;
             }
@@ -263,11 +270,13 @@ namespace MHelper
                             int lo = Marshal.ReadInt32(buf, co + 16) / 1000, hi = Marshal.ReadInt32(buf, co + 20) / 1000;
                             if (dom == 0)
                             {
+                                info.HasCoreOffset = true;
                                 info.CoreMhz = d;
                                 if (hi > lo) { info.CoreMin = Math.Max(info.CoreMin, lo); info.CoreMax = Math.Min(info.CoreMax, hi); }
                             }
                             else
                             {
+                                info.HasMemoryOffset = true;
                                 info.MemMhz = d;
                                 if (hi > lo) { info.MemMin = Math.Max(info.MemMin, lo); info.MemMax = Math.Min(info.MemMax, hi); }
                             }
@@ -326,8 +335,7 @@ namespace MHelper
                     GpuClockInfo info = Read(false, out e);
                     if (info == null || !info.Awake) { error = e ?? AsleepMessage; return false; }
                     if (!info.Editable) { error = Err(NotSupported); return false; }
-                    coreMhz = Math.Max(info.CoreMin, Math.Min(info.CoreMax, coreMhz));
-                    memMhz = Math.Max(info.MemMin, Math.Min(info.MemMax, memMhz));
+                    ClampOffsets(info, ref coreMhz, ref memMhz);
 
                     IntPtr buf = Marshal.AllocHGlobal(SizeV1);
                     try
@@ -358,7 +366,26 @@ namespace MHelper
             }
         }
 
-        private static void WriteClock(IntPtr buf, int co, int domain, int mhz)
+        internal static void ClampOffsets(GpuClockInfo info, ref int coreMhz, ref int memMhz)
+        {
+            coreMhz = Math.Max(info.CoreMin, Math.Min(info.CoreMax, coreMhz));
+            memMhz = Math.Max(info.MemMin, Math.Min(info.MemMax, memMhz));
+        }
+
+        internal static string ClockArguments(int? maxMhz, out bool setLimit)
+        {
+            string args;
+            setLimit = maxMhz.HasValue && maxMhz.Value > 0;
+            if (setLimit)
+            {
+                int v = Math.Max(LimitMin, Math.Min(LimitMax, maxMhz.Value));
+                args = "-lgc 0," + v.ToString(CultureInfo.InvariantCulture);
+            }
+            else args = "-rgc";
+            return args;
+        }
+
+        internal static void WriteClock(IntPtr buf, int co, int domain, int mhz)
         {
             Marshal.WriteInt32(buf, co, domain);
             Marshal.WriteInt32(buf, co + 4, 0);            // typeId: single
@@ -380,14 +407,8 @@ namespace MHelper
                     if (!Awake(out rc)) { error = _gpu == IntPtr.Zero ? Err(rc) : AsleepMessage; return false; }
                     string exe = FindSmi();
                     if (exe == null) { error = L.T("nvidia-smi not found."); return false; }
-                    string args;
-                    bool setLimit = maxMhz.HasValue && maxMhz.Value > 0;
-                    if (setLimit)
-                    {
-                        int v = Math.Max(LimitMin, Math.Min(LimitMax, maxMhz.Value));
-                        args = "-lgc 0," + v.ToString(CultureInfo.InvariantCulture);
-                    }
-                    else args = "-rgc";
+                    bool setLimit;
+                    string args = ClockArguments(maxMhz, out setLimit);
                     var psi = new ProcessStartInfo(exe, args)
                     {
                         CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden,
@@ -426,23 +447,41 @@ namespace MHelper
             return File.Exists(b) ? b : null;
         }
 
-        // For MainForm: startup and after a performance-mode change. Quiet no-op unless enabled and the GPU is awake.
-        // May take a few seconds (nvidia-smi): call on a background thread.
-        public static void ApplySaved(AppSettings settings)
+        /// <summary>
+        /// Whether ApplySaved has something to do: the saved tuning ("Apply on startup"), or only a clock limit that was
+        /// removed while the GPU slept and may still be in the driver.
+        /// </summary>
+        public static bool HasSavedWork(AppSettings settings)
+        {
+            return settings.GetExtraBool(KeyEnabled, false) || OnlyLimitReset(settings);
+        }
+
+        private static bool OnlyLimitReset(AppSettings settings)
+        {
+            return !settings.GetExtraBool(KeyEnabled, false)
+                && settings.GetExtraBool(KeyLimitActive, false) && settings.GetExtraInt(KeyLimit, 0) <= 0;
+        }
+
+        // For MainForm: startup, after a performance-mode change, and once a sleeping GPU woke up. Quiet no-op unless
+        // enabled and the GPU is awake. May take a few seconds (nvidia-smi): call on a background thread.
+        // False = the GPU is asleep, so it is still to do (MainForm waits for the GPU then).
+        public static bool ApplySaved(AppSettings settings)
         {
             try
             {
-                if (settings == null || !settings.GetExtraBool(KeyEnabled, false)) return;
+                if (settings == null || !HasSavedWork(settings)) return true;
                 string lab;
-                if (CurveLabInUse(out lab)) return;   // the lab owns the GPU clocks: write nothing, change no setting
+                if (CurveLabInUse(out lab)) return true;   // the lab owns the GPU clocks: write nothing, change no setting
                 lock (Gate)
                 {
-                    if (!EnsureInit()) return;
+                    if (!EnsureInit()) return true;
                     int rc;
-                    if (!Awake(out rc)) return;
+                    if (!Awake(out rc)) return _gpu == IntPtr.Zero;   // zero = the driver lost it, not asleep
                 }
                 string err;
-                Apply(settings.GetExtraInt(KeyCore, 0), settings.GetExtraInt(KeyMem, 0), out err);
+                if (!OnlyLimitReset(settings)
+                    && !Apply(settings.GetExtraInt(KeyCore, 0), settings.GetExtraInt(KeyMem, 0), out err)
+                    && IsAsleepError(err)) return false;   // fell asleep in between
                 int limit = settings.GetExtraInt(KeyLimit, 0);
                 bool wasActive = settings.GetExtraBool(KeyLimitActive, false);
                 bool active;
@@ -453,14 +492,17 @@ namespace MHelper
                 }
                 if (limit > 0) SetClockLimit(limit, out err);
                 else if (active) SetClockLimit(null, out err);   // the limit was removed: -rgc (only when one was set)
+                else err = null;
+                bool asleep = IsAsleepError(err);
                 lock (Gate) { active = _limitActive; }
                 if (active != wasActive)
                 {
                     settings.SetExtra(KeyLimitActive, active ? "True" : null);
                     settings.Save(out err);
                 }
+                return !asleep;
             }
-            catch { }
+            catch { return true; }
         }
     }
 }

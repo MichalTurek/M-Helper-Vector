@@ -55,6 +55,11 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
+      - name: Run Vector power regression tests
+        shell: powershell
+        run: |
+          .\Test-VectorPerformance.ps1 -Assembly .\M-Helper.exe
+
       - name: Check the exe version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
         shell: powershell
