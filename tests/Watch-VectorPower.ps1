@@ -45,7 +45,7 @@ function ConvertFrom-VectorSample([string]$Line, [string[]]$Columns, [string]$Po
 }
 
 function Add-VectorCpuSample($Row, $Cpu) {
-    foreach ($field in 'CpuTime','CpuW','CpuMaxMHz','CpuPAvgMHz','CpuLimits','CpuReason') {
+    foreach ($field in 'CpuTime','CpuW','CpuMaxMHz','CpuPAvgMHz','CpuLimits','CpuReason','WinSource','WinSelected','WinActive','EnergySaver') {
         $value = if ($null -eq $Cpu) { 'N/A' } else { $Cpu.$field }
         Add-Member -InputObject $Row -MemberType NoteProperty -Name $field -Value $value
     }
@@ -64,8 +64,12 @@ if ($SelfTest) {
     Add-VectorCpuSample $row $null
     if ($row.CpuW -ne 'N/A' -or $row.Index -ne '1') { throw 'Missing CPU sample misread' }
     $paired = ConvertFrom-VectorSample '0, P0, 98, 159.57, 2340, 64' @($basic.Keys) Online
-    $cpu = [pscustomobject]@{CpuTime='T1';CpuW='28.2';CpuMaxMHz='3900';CpuPAvgMHz='3800';CpuLimits='MSR 45W/90W';CpuReason='PL1'}
+    $cpu = [pscustomobject]@{CpuTime='T1';CpuW='28.2';CpuMaxMHz='3900';CpuPAvgMHz='3800';CpuLimits='MSR 45W/90W';CpuReason='PL1';WinSource='AC';WinSelected='Performance';WinActive='Efficiency';EnergySaver='False'}
     Add-VectorCpuSample $paired $cpu
+    if ($paired.WinSource -ne 'AC' -or $paired.WinSelected -ne 'Performance' -or
+        $paired.WinActive -ne 'Efficiency' -or $paired.EnergySaver -ne 'False') {
+        throw 'Power mode sample mismatch'
+    }
     if ($paired.CpuReason -ne 'PL1' -or $paired.CpuW -ne '28.2' -or $paired.DrawW -ne '159.57') {
         throw 'Paired CPU and GPU samples were misaligned'
     }

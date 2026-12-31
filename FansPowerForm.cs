@@ -60,6 +60,11 @@ namespace MHelper
         private Button _btnBoostOff, _btnBoostEff, _btnBoostAgg;
         private Button _btnPwrEff, _btnPwrBal, _btnPwrPerf;
         private Label _lblWinPowerStatus;
+        private Label _lblWindowsModes;
+        private System.Windows.Forms.Timer _powerTimer;
+        private WindowsPowerMode _requestedMode = WindowsPowerMode.Unknown;
+        private bool? _requestedAc;
+        private uint _powerError;
 
         // Fan curves & manual sliders (unused if ShowCustomFanCurves == false)
         private readonly NumericUpDown[] _cpuNum = new NumericUpDown[7];
@@ -189,6 +194,7 @@ namespace MHelper
                 _intelLiveTimer = null;
             }
             if (_presetMenu != null) _presetMenu.Dispose();
+            if (_powerTimer != null) _powerTimer.Dispose();
             _toolTip.Dispose();
             base.OnFormClosed(e);
         }
@@ -575,7 +581,7 @@ namespace MHelper
             // --- CARD 2: WINDOWS POWER & CPU BOOST ---
             if (_cats.ShowWindowsPower)
             {
-                int winCardH = _cats.ShowRyzenTuning ? S(116) : S(138);
+                int winCardH = _cats.ShowRyzenTuning ? S(151) : S(173);
                 var cardWin = CreateCard(pad - 1, y, w, winCardH, L.T("WINDOWS POWER MODE & CPU TURBO BOOST"));
                 int bw3 = (w - cpad * 2 - gap * 2) / 3;
                 var lblB = new Label { Text = L.T("CPU Turbo Boost:"), ForeColor = TextMuted, Font = UiFonts.Regular83, Location = new Point(cpad, S(27)), AutoSize = true, UseMnemonic = false };
@@ -595,6 +601,20 @@ namespace MHelper
 
                 cardWin.Controls.AddRange(new Control[] { lblB, _btnBoostOff, _btnBoostEff, _btnBoostAgg, _btnPwrEff, _btnPwrBal, _btnPwrPerf });
 
+                _lblWindowsModes = new Label
+                {
+                    Font = UiFonts.Regular80,
+                    ForeColor = TextMuted,
+                    Location = new Point(cpad, S(110)),
+                    Size = new Size(w - cpad * 2, S(36)),
+                    AutoEllipsis = true,
+                    UseMnemonic = false
+                };
+                cardWin.Controls.Add(_lblWindowsModes);
+                _powerTimer = new System.Windows.Forms.Timer { Interval = 1500 };
+                _powerTimer.Tick += delegate { if (Visible) RefreshPowerModes(); };
+                _powerTimer.Start();
+
                 if (!_cats.ShowRyzenTuning)
                 {
                     _lblWinPowerStatus = new Label
@@ -602,7 +622,7 @@ namespace MHelper
                         Text = "",
                         Font = UiFonts.Regular80,
                         ForeColor = TextMuted,
-                        Location = new Point(cpad, S(110)),
+                        Location = new Point(cpad, S(146)),
                         Size = new Size(w - cpad * 2, S(18)),
                         UseMnemonic = false
                     };
@@ -958,9 +978,10 @@ namespace MHelper
 
         private void ApplyWinPower(WindowsPowerMode mode)
         {
-            bool ok = SystemTuning.SetWindowsPowerMode(mode);
-            SetWinPowerFeedback(ok ? L.F("Windows Power Mode set to {0}.", PowerModeName(mode)) : L.T("Failed to set Windows Power Mode."), ok);
-            RefreshWinPower();
+            _requestedAc = SystemTuning.ReadWindowsPower().OnAc;
+            _requestedMode = mode;
+            _powerError = SystemTuning.RequestWindowsPowerMode(mode, _requestedAc);
+            RefreshPowerModes();
         }
 
         // Display names for the enum values (English = the enum name, as before).
@@ -981,10 +1002,10 @@ namespace MHelper
         {
             switch (mode)
             {
-                case WindowsPowerMode.BestPowerEfficiency: return L.T("BestPowerEfficiency");
+                case WindowsPowerMode.BestPowerEfficiency: return L.T("Best Efficiency");
                 case WindowsPowerMode.Balanced: return L.T("Balanced");
-                case WindowsPowerMode.BestPerformance: return L.T("BestPerformance");
-                default: return mode.ToString();
+                case WindowsPowerMode.BestPerformance: return L.T("Best Performance");
+                default: return "?";
             }
         }
 
@@ -1525,7 +1546,34 @@ namespace MHelper
             StyleButton(_btnBoostEff, b == CpuBoostMode.EfficientEnabled || b == CpuBoostMode.EfficientAggressive, AccentBlue);
             StyleButton(_btnBoostAgg, b == CpuBoostMode.Aggressive || b == CpuBoostMode.Enabled, AccentRed);
 
-            WindowsPowerMode p = SystemTuning.GetWindowsPowerMode();
+            RefreshPowerModes();
+        }
+
+        private void RefreshPowerModes()
+        {
+            var state = SystemTuning.ReadWindowsPower();
+            if (_requestedAc != state.OnAc || state.Confirmed(_requestedMode, _requestedAc))
+            {
+                _requestedMode = WindowsPowerMode.Unknown;
+                _powerError = 0;
+            }
+
+            string source = state.OnAc.HasValue ? (state.OnAc.Value ? "AC" : "DC") : "?";
+            string summary = L.F("{0} | Selected {1} | Active {2}", source,
+                PowerModeName(state.Configured), PowerModeName(state.Effective));
+            string note = "";
+            if (!state.OnAc.HasValue) note = L.T("Unknown power source. Cannot select a mode.");
+            else if (_powerError != 0) note = L.F("Windows rejected the change (error {0}).", _powerError);
+            else if (_requestedMode != WindowsPowerMode.Unknown && state.Highlight != _requestedMode)
+                note = L.F("Windows has not confirmed {0}.", PowerModeName(_requestedMode));
+            else if (state.Different) note = L.T("Windows is using a different mode.");
+            else if (state.Configured == WindowsPowerMode.Unknown) note = L.T("Saved mode unavailable.");
+            else if (state.Effective == WindowsPowerMode.Unknown) note = L.T("Active mode unavailable.");
+            if (state.EnergySaver == true) note = (note + " " + L.T("Energy saver is on.")).Trim();
+            _lblWindowsModes.Text = note.Length == 0 ? summary : summary + Environment.NewLine + note;
+            _lblWindowsModes.ForeColor = note.Length == 0 ? TextPrimary : AccentAmber;
+
+            WindowsPowerMode p = state.Highlight;
             StyleButton(_btnPwrEff, p == WindowsPowerMode.BestPowerEfficiency, AccentGreen);
             StyleButton(_btnPwrBal, p == WindowsPowerMode.Balanced, AccentBlue);
             StyleButton(_btnPwrPerf, p == WindowsPowerMode.BestPerformance, AccentRed);

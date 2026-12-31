@@ -88,7 +88,6 @@ namespace MHelper
         }
 
         [DllImport("powrprof.dll")] private static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
-        [DllImport("powrprof.dll")] private static extern uint PowerGetEffectiveOverlayScheme(out Guid overlay);
         [DllImport("powrprof.dll")] private static extern uint PowerReadACValueIndex(IntPtr root, IntPtr scheme, ref Guid group, ref Guid key, out uint value);
         [DllImport("powrprof.dll")] private static extern uint PowerReadDCValueIndex(IntPtr root, IntPtr scheme, ref Guid group, ref Guid key, out uint value);
         [DllImport("kernel32.dll")] private static extern IntPtr LocalFree(IntPtr p);
@@ -112,7 +111,9 @@ namespace MHelper
 
         private static void WindowsPolicy()
         {
-            PowerLineStatus ac = SystemInformation.PowerStatus.PowerLineStatus;
+            var state = SystemTuning.ReadWindowsPower();
+            PowerLineStatus ac = !state.OnAc.HasValue ? PowerLineStatus.Unknown :
+                state.OnAc.Value ? PowerLineStatus.Online : PowerLineStatus.Offline;
             Info("Power source", ac == PowerLineStatus.Unknown ? null : ac.ToString());
             if (settings.LoadedForProbe) Info("AC/DC rule", MainForm.PowerRuleFor(settings, ac), "Configured rule only. See MSI mode for actual EC state");
             IntPtr scheme;
@@ -127,11 +128,21 @@ namespace MHelper
                 finally { LocalFree(scheme); }
             }
             else Info("Power plan", null);
-            Guid mode;
-            if (PowerGetEffectiveOverlayScheme(out mode) != 0) Info("Power overlay", null);
-            else Info("Power overlay", mode == Guid.Empty ? "Balanced" :
-                mode == new Guid("ded574b5-45a0-4f42-8737-46345c09c238") ? "Performance" :
-                mode == new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a") ? "Efficiency" : mode.ToString());
+            Info("Windows preference", ModeName(state.Configured), "Saved for the current power source");
+            Info("Power overlay", ModeName(state.Effective), state.Different ?
+                "Windows is using a different mode from the saved preference" : "Effective Windows mode");
+            Info("Energy saver", state.EnergySaver);
+        }
+
+        private static string ModeName(WindowsPowerMode mode)
+        {
+            switch (mode)
+            {
+                case WindowsPowerMode.BestPowerEfficiency: return "Efficiency";
+                case WindowsPowerMode.Balanced: return "Balanced";
+                case WindowsPowerMode.BestPerformance: return "Performance";
+                default: return null;
+            }
         }
 
         private static void Limit(string name, int? target, double watts, bool enabled)
@@ -159,7 +170,12 @@ namespace MHelper
                         if (cpu.TryReadLivePower(out watts, out bits)) power = watts.ToString("0.0");
                         cpu.TryReadOverlayClocks(true, out max, out avg, out limits, out reason);
                     }
+                    var state = live ? SystemTuning.ReadWindowsPower() : new WindowsPowerReading();
                     Console.WriteLine(json.Serialize(new {
+                        WinSource = !state.OnAc.HasValue ? "N/A" : state.OnAc.Value ? "AC" : "DC",
+                        WinSelected = ModeName(state.Configured) ?? "N/A",
+                        WinActive = ModeName(state.Effective) ?? "N/A",
+                        EnergySaver = state.EnergySaver.HasValue ? state.EnergySaver.Value.ToString() : "N/A",
                         CpuTime = DateTimeOffset.Now.ToString("o"),
                         CpuW = power ?? "N/A", CpuMaxMHz = max > 0 ? max.ToString() : "N/A",
                         CpuPAvgMHz = avg > 0 ? avg.ToString() : "N/A",

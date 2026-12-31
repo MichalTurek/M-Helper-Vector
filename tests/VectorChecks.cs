@@ -69,8 +69,59 @@ namespace MHelper
             count++;
         }
 
+        private static void WindowsModes()
+        {
+            var modes = new[] { WindowsPowerMode.BestPowerEfficiency, WindowsPowerMode.Balanced, WindowsPowerMode.BestPerformance };
+            var ids = new[] { new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a"), Guid.Empty,
+                new Guid("ded574b5-45a0-4f42-8737-46345c09c238") };
+            var state = new WindowsPowerReading { OnAc = true };
+            Check(state.Highlight == WindowsPowerMode.Unknown, "no invented balanced reading");
+            Check(!state.Confirmed(WindowsPowerMode.Unknown, true), "unknown is never confirmed");
+            Check(SystemTuning.DecodeWindowsMode(new Guid("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")) == WindowsPowerMode.Unknown, "custom mode");
+
+            int ac = 0, dc = 0, legacy = 0;
+            Guid written = Guid.Empty;
+            SystemTuning.ModeWriter plug = delegate(ref Guid g) { ac++; written = g; return 0; };
+            SystemTuning.ModeWriter battery = delegate(ref Guid g) { dc++; written = g; return 0; };
+            Func<Guid, uint> fallback = delegate(Guid g) { legacy++; written = g; return 0; };
+            for (int i = 0; i < modes.Length; i++)
+            {
+                Check(SystemTuning.DecodeWindowsMode(ids[i]) == modes[i], "Windows mode mapping");
+                Check(SystemTuning.WritePowerPreference(modes[i], true, plug, battery, fallback) == 0 &&
+                    ac == i + 1 && dc == i && written == ids[i], "AC only");
+                Check(SystemTuning.WritePowerPreference(modes[i], false, plug, battery, fallback) == 0 &&
+                    ac == i + 1 && dc == i + 1 && written == ids[i], "DC only");
+                state.Configured = WindowsPowerMode.Unknown;
+                state.Effective = modes[i];
+                Check(state.Highlight == modes[i] && !state.Confirmed(modes[i], true), "effective only");
+                state.Configured = modes[i];
+                state.Effective = WindowsPowerMode.Unknown;
+                Check(state.Highlight == modes[i] && !state.Confirmed(modes[i], true), "preference only");
+                foreach (var active in modes)
+                {
+                    state.Effective = active;
+                    Check(state.Highlight == modes[i] && state.Different == (active != modes[i]), "selection vs effective");
+                    Check(state.Confirmed(modes[i], true) == (active == modes[i]), "read-back required");
+                    Check(!state.Confirmed(modes[i], false), "source changed during write");
+                }
+            }
+
+            var perf = WindowsPowerMode.BestPerformance;
+            Check(!state.Confirmed(WindowsPowerMode.Balanced, true), "unchanged after request");
+            Check(SystemTuning.WritePowerPreference(perf, null, plug, battery, fallback) != 0, "source unknown");
+            Check(SystemTuning.WritePowerPreference(WindowsPowerMode.Unknown, true, plug, battery, fallback) != 0, "invalid mode");
+            Check(ac == 3 && dc == 3 && legacy == 0, "invalid input never writes");
+            SystemTuning.ModeWriter denied = delegate(ref Guid g) { return 5; };
+            Check(SystemTuning.WritePowerPreference(perf, true, denied, battery, fallback) == 5 && legacy == 0, "preserve OS error");
+            SystemTuning.ModeWriter missing = delegate(ref Guid g) { throw new EntryPointNotFoundException(); };
+            Check(SystemTuning.WritePowerPreference(modes[0], false, plug, missing, fallback) == 0 &&
+                legacy == 1 && written == ids[0], "legacy only for missing API");
+        }
+
         internal static void Run()
         {
+            WindowsModes();
+            Console.WriteLine("PASS Windows AC/DC selection, effective mode and overrides");
             Intel();
             Console.WriteLine("PASS Intel simulated writes, read-back, locks and rollback");
             Profiles();

@@ -23,7 +23,9 @@ try {
     & $exe --test
     if ($LASTEXITCODE -ne 0) { throw "Vector probe tests failed ($LASTEXITCODE)" }
     $missing = 'sample' | & $exe --offline-stream | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $missing.CpuW -ne 'N/A' -or $missing.CpuLimits -ne 'N/A') {
+    if ($LASTEXITCODE -ne 0 -or $missing.CpuW -ne 'N/A' -or $missing.CpuLimits -ne 'N/A' -or
+        $missing.WinSource -ne 'N/A' -or $missing.WinSelected -ne 'N/A' -or
+        $missing.WinActive -ne 'N/A' -or $missing.EnergySaver -ne 'N/A') {
         throw 'Missing sensors must remain unavailable'
     }
     if (!$Full) { return }

@@ -16,9 +16,33 @@ namespace MHelper.Hardware
 {
     public enum WindowsPowerMode
     {
+        Unknown = -1,
         BestPowerEfficiency = 0,
         Balanced = 1,
         BestPerformance = 2
+    }
+
+    internal sealed class WindowsPowerReading
+    {
+        internal bool? OnAc, EnergySaver;
+        internal WindowsPowerMode Configured = WindowsPowerMode.Unknown;
+        internal WindowsPowerMode Effective = WindowsPowerMode.Unknown;
+
+        internal WindowsPowerMode Highlight
+        {
+            get { return Configured == WindowsPowerMode.Unknown ? Effective : Configured; }
+        }
+
+        internal bool Different
+        {
+            get { return Configured != WindowsPowerMode.Unknown && Effective != WindowsPowerMode.Unknown && Configured != Effective; }
+        }
+
+        internal bool Confirmed(WindowsPowerMode requested, bool? source)
+        {
+            return source.HasValue && source == OnAc && requested != WindowsPowerMode.Unknown &&
+                Configured == requested && Effective == requested;
+        }
     }
 
     public enum CpuBoostMode
@@ -1605,6 +1629,28 @@ namespace MHelper.Hardware
             "OmApSvcBroker"
         };
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SystemPowerStatus
+        {
+            public byte ACLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+            public uint BatteryLifeTime, BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerGetUserConfiguredACPowerMode(out Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerGetUserConfiguredDCPowerMode(out Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerSetUserConfiguredACPowerMode(ref Guid mode);
+
+        [DllImport("powrprof.dll")]
+        private static extern uint PowerSetUserConfiguredDCPowerMode(ref Guid mode);
+
         [DllImport("powrprof.dll")]
         private static extern uint PowerGetEffectiveOverlayScheme(out Guid effectiveOverlayGuid);
 
@@ -1629,34 +1675,84 @@ namespace MHelper.Hardware
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr hMem);
 
+        internal static WindowsPowerMode DecodeWindowsMode(Guid mode)
+        {
+            if (mode == OverlayEfficiency) return WindowsPowerMode.BestPowerEfficiency;
+            if (mode == OverlayBalanced) return WindowsPowerMode.Balanced;
+            if (mode == OverlayPerformance) return WindowsPowerMode.BestPerformance;
+            return WindowsPowerMode.Unknown;
+        }
+
         public static WindowsPowerMode GetWindowsPowerMode()
         {
             try
             {
                 Guid g;
-                if (PowerGetEffectiveOverlayScheme(out g) == 0)
-                {
-                    if (g == OverlayEfficiency) return WindowsPowerMode.BestPowerEfficiency;
-                    if (g == OverlayPerformance) return WindowsPowerMode.BestPerformance;
-                }
+                if (PowerGetEffectiveOverlayScheme(out g) == 0) return DecodeWindowsMode(g);
             }
-            catch { }
-            return WindowsPowerMode.Balanced;
+            catch (EntryPointNotFoundException) { }
+            return WindowsPowerMode.Unknown;
+        }
+
+        internal static WindowsPowerReading ReadWindowsPower()
+        {
+            var reading = new WindowsPowerReading();
+            SystemPowerStatus status;
+            if (GetSystemPowerStatus(out status))
+            {
+                if (status.ACLineStatus <= 1) reading.OnAc = status.ACLineStatus == 1;
+                if (status.SystemStatusFlag <= 1) reading.EnergySaver = status.SystemStatusFlag == 1;
+            }
+            if (reading.OnAc.HasValue)
+            {
+                try
+                {
+                    Guid g;
+                    uint error = reading.OnAc.Value ? PowerGetUserConfiguredACPowerMode(out g)
+                                                    : PowerGetUserConfiguredDCPowerMode(out g);
+                    if (error == 0) reading.Configured = DecodeWindowsMode(g);
+                }
+                catch (EntryPointNotFoundException) { } // Older Windows exposes only the active overlay.
+            }
+            reading.Effective = GetWindowsPowerMode();
+            return reading;
+        }
+
+        internal delegate uint ModeWriter(ref Guid mode);
+
+        internal static uint RequestWindowsPowerMode(WindowsPowerMode mode, bool? onAc)
+        {
+            // Resolve optional native exports inside the guarded calls, including on Windows 10.
+            return WritePowerPreference(mode, onAc,
+                delegate(ref Guid g) { return PowerSetUserConfiguredACPowerMode(ref g); },
+                delegate(ref Guid g) { return PowerSetUserConfiguredDCPowerMode(ref g); },
+                delegate(Guid g) { return PowerSetActiveOverlayScheme(g); });
+        }
+
+        internal static uint WritePowerPreference(WindowsPowerMode mode, bool? onAc,
+            ModeWriter ac, ModeWriter dc, Func<Guid, uint> legacy)
+        {
+            if (!onAc.HasValue) return 87; // Never guess which preference to change.
+            Guid g;
+            switch (mode)
+            {
+                case WindowsPowerMode.BestPowerEfficiency: g = OverlayEfficiency; break;
+                case WindowsPowerMode.Balanced: g = OverlayBalanced; break;
+                case WindowsPowerMode.BestPerformance: g = OverlayPerformance; break;
+                default: return 87;
+            }
+            try
+            {
+                try { return onAc.Value ? ac(ref g) : dc(ref g); }
+                catch (EntryPointNotFoundException) { return legacy(g); }
+            }
+            catch (EntryPointNotFoundException) { return 127; }
         }
 
         public static bool SetWindowsPowerMode(WindowsPowerMode mode)
         {
-            try
-            {
-                Guid g = mode == WindowsPowerMode.BestPowerEfficiency ? OverlayEfficiency
-                    : mode == WindowsPowerMode.BestPerformance ? OverlayPerformance
-                    : OverlayBalanced;
-                return PowerSetActiveOverlayScheme(g) == 0;
-            }
-            catch
-            {
-                return false;
-            }
+            bool? source = ReadWindowsPower().OnAc;
+            return RequestWindowsPowerMode(mode, source) == 0 && ReadWindowsPower().Confirmed(mode, source);
         }
 
         public static CpuBoostMode GetCpuBoostMode()

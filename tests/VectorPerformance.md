@@ -24,6 +24,12 @@ With no switches, the runner executes the profile regression suite, parses synth
 
 The CPU values in mV are offsets. The P0 deltas are offsets in MHz. Neither measures the entire GPU voltage/frequency curve. The clock ceiling and Dynamic Boost cannot be proven from instantaneous clocks and watts. The saved INI can differ from pending changes in the UI. A difference alone does not establish a fault. Simulated tests throw on failure. Hardware findings are diagnostic and do not determine the script exit code.
 
+## Windows power mode
+
+The highlighted button shows the saved preference for the current power source. If Windows cannot report a preference, the highlight follows the effective mode and the panel flags the missing reading. Refreshing only reads the state. The selector leaves the MSI mode, CPU boost and energy saver alone.
+
+With the charger connected, select Best Performance in the newly built app. Wait for a refresh and compare `Windows preference` with `Power overlay` in the full report. If the first is Performance and the second is Efficiency, check `Energy saver` and Windows power policies. A difference alone cannot identify the cause. The timed CSV includes `WinSource`, `WinSelected`, `WinActive` and `EnergySaver` for comparison across focus changes.
+
 ## Reproducing a drop
 
 Start the game first. Use the same replay section, charger, graphics and frame limit for both runs. Allow each mode to settle before starting a trace. Use separate runs for Balanced and Extreme. Note the local time of the FPS drop, since the logger does not capture FPS.
