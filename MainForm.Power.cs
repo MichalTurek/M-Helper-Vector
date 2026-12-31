@@ -337,6 +337,8 @@ namespace MHelper
                 {
                     Thread.Sleep(ResumeEcMs);
                     if (IsDisposed) return;
+                    // A charger change while asleep may not raise StatusChange.
+                    if (IsHandleCreated) BeginInvoke((Action)(() => { if (!IsDisposed) WindowsSaver.Sync(_settings); }));
                     // Same power source: a mode picked by hand stays, as it does without a sleep.
                     ShiftMode rule = ResumeRule(_settings, acBefore, SystemInformation.PowerStatus.PowerLineStatus);
                     if (rule != ShiftMode.Unknown) want = rule;
@@ -359,6 +361,7 @@ namespace MHelper
 
         private void CheckPowerSource(bool force)
         {
+            WindowsSaver.Sync(_settings);
             PowerLineStatus pls = SystemInformation.PowerStatus.PowerLineStatus;
             if (pls == PowerLineStatus.Unknown) return;
             int ac = pls == PowerLineStatus.Online ? 1 : 0;

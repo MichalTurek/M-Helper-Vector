@@ -1602,6 +1602,86 @@ namespace MHelper.Hardware
         }
     }
 
+    // Optional Windows 11 24H2+ switch, independent of MSI profiles. UI thread only.
+    internal static class WindowsSaver
+    {
+        internal const string Key = "Auto.WindowsSaver";
+        private static bool? lastAc;
+        internal static int Error { get; private set; }
+
+        internal static bool Supported
+        {
+            get
+            {
+                try
+                {
+                    int build;
+                    return int.TryParse(Registry.GetValue(
+                        @"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                        "CurrentBuildNumber", "") as string, out build) && build >= 26100;
+                }
+                catch { return false; }
+            }
+        }
+
+        // Separate from the legacy battery flag, which can stay zero on AC.
+        internal static bool? ReadSwitch()
+        {
+            try
+            {
+                object raw = Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power",
+                    "EnergySaverState", null);
+                if (raw is int) return Decode((int)raw);
+            }
+            catch { }
+            return null;
+        }
+
+        internal static bool? Decode(int value)
+        {
+            if (value == 1) return true;
+            if (value == 2) return false;
+            return null;
+        }
+
+        // Same undocumented WNF request used by G-Helper (app/Mode/PowerNative.cs).
+        // Request only. Never edit registry values, policies or power plans.
+        [DllImport("ntdll.dll")]
+        private static extern int RtlPublishWnfStateData(ulong name, IntPtr type,
+            ref int data, uint length, IntPtr scope);
+
+        private static int Publish(int value)
+        {
+            try
+            {
+                return RtlPublishWnfStateData(0x41C6013DA3BC3075UL, IntPtr.Zero,
+                    ref value, 4, IntPtr.Zero);
+            }
+            catch (EntryPointNotFoundException) { return 127; }
+        }
+
+        internal static int Transition(bool enabled, bool? ac, ref bool? previous, Func<int, int> send)
+        {
+            if (!enabled) { previous = null; return 0; }
+            if (!ac.HasValue || ac == previous) return 0;
+            previous = ac; // Never fight a manual change or loop on our own status notifications.
+            return send(ac.Value ? 2 : 1);
+        }
+
+        internal static void Sync(AppSettings settings)
+        {
+            if (!settings.GetExtraBool(Key, false) || !settings.GetCategories().ShowWindowsPower)
+            {
+                Error = Transition(false, null, ref lastAc, Publish);
+                return;
+            }
+            bool? ac = SystemTuning.ReadWindowsPower().OnAc;
+            if (!ac.HasValue || ac == lastAc) return;
+            if (!Supported) { Error = 50; return; }
+            Error = Transition(true, ac, ref lastAc, Publish);
+        }
+    }
+
     public static class SystemTuning
     {
         private static readonly Guid OverlayEfficiency = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a");

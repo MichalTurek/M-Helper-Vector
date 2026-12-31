@@ -32,6 +32,14 @@ With the charger connected, select Best Performance in the newly built app. Wait
 
 The CSV field `EnergySaver` preserves the old battery saver flag from GetSystemPowerStatus. It cannot rule out every energy saving state on AC.
 
+### Optional Energy Saver automation
+
+In Fans + Power, enable the experimental energy saver checkbox on Windows 11 24H2 or newer. While M-Helper runs, it requests Energy Saver on battery and off on AC. It runs once when enabled, on startup and on power source changes including during sleep. Manual changes persist until the next transition or restart. Disabling the checkbox or exiting stops automation and leaves the last Windows setting in place.
+
+This uses an undocumented Windows notification also used by [G-Helper](https://github.com/seerge/g-helper/blob/main/app/Mode/PowerNative.cs). The switch reading is separate from the active overlay. A question mark means no recognized value. Windows may ignore the request. The rule does not edit registry values, change the battery threshold or select MSI profiles.
+
+Test with the charger connected, then unplug and reconnect. Wait a few seconds at each step. Compare the switch in Windows Settings with the M-Helper readout and check that the original AC power mode returns. The test suite simulates these events without sending notifications.
+
 ### Standalone Windows check
 
 Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-VectorWindowsMode.ps1 -Seconds 60` in a normal terminal. This one script needs no other repository files. It samples Windows every half second and prints changes without writing settings or files. Use `-Seconds 0` for one sample. The separate `-SelfTest` uses simulated notifications only.

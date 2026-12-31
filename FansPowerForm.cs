@@ -60,7 +60,8 @@ namespace MHelper
         private Button _btnBoostOff, _btnBoostEff, _btnBoostAgg;
         private Button _btnPwrEff, _btnPwrBal, _btnPwrPerf;
         private Label _lblWinPowerStatus;
-        private Label _lblWindowsModes;
+        private Label _lblWindowsModes, _lblSaver;
+        private CheckBox _autoSaver;
         private System.Windows.Forms.Timer _powerTimer;
         private WindowsPowerMode _requestedMode = WindowsPowerMode.Unknown;
         private bool? _requestedAc;
@@ -581,7 +582,7 @@ namespace MHelper
             // --- CARD 2: WINDOWS POWER & CPU BOOST ---
             if (_cats.ShowWindowsPower)
             {
-                int winCardH = _cats.ShowRyzenTuning ? S(151) : S(173);
+                int winCardH = _cats.ShowRyzenTuning ? S(193) : S(215);
                 var cardWin = CreateCard(pad - 1, y, w, winCardH, L.T("WINDOWS POWER MODE & CPU TURBO BOOST"));
                 int bw3 = (w - cpad * 2 - gap * 2) / 3;
                 var lblB = new Label { Text = L.T("CPU Turbo Boost:"), ForeColor = TextMuted, Font = UiFonts.Regular83, Location = new Point(cpad, S(27)), AutoSize = true, UseMnemonic = false };
@@ -611,6 +612,36 @@ namespace MHelper
                     UseMnemonic = false
                 };
                 cardWin.Controls.Add(_lblWindowsModes);
+                _autoSaver = new CheckBox
+                {
+                    Location = new Point(cpad, S(145)), Size = new Size(w - cpad * 2, S(22)),
+                    Text = L.T("Energy saver on battery, off when plugged in (experimental)"),
+                    ForeColor = TextPrimary, UseMnemonic = false, Font = UiFonts.Regular80,
+                    Checked = _settings.GetExtraBool(WindowsSaver.Key, false),
+                    Enabled = WindowsSaver.Supported || _settings.GetExtraBool(WindowsSaver.Key, false)
+                };
+                _lblSaver = new Label
+                {
+                    Location = new Point(cpad, S(169)), Size = new Size(w - cpad * 2, S(18)),
+                    Font = UiFonts.Regular80, UseMnemonic = false, AutoEllipsis = true
+                };
+                _autoSaver.Click += delegate
+                {
+                    string old = _settings.GetExtra(WindowsSaver.Key);
+                    bool requested = _autoSaver.Checked;
+                    _settings.SetExtra(WindowsSaver.Key, requested);
+                    string error = "";
+                    if (_settings.GetExtraBool(WindowsSaver.Key, !requested) != requested || !_settings.Save(out error))
+                    {
+                        _settings.SetExtra(WindowsSaver.Key, old);
+                        _autoSaver.Checked = !requested;
+                        MessageBox.Show(this, L.T("Could not save the energy saver rule.") + " " + error, "M-Helper");
+                        return;
+                    }
+                    WindowsSaver.Sync(_settings);
+                    RefreshPowerModes();
+                };
+                cardWin.Controls.AddRange(new Control[] { _autoSaver, _lblSaver });
                 _powerTimer = new System.Windows.Forms.Timer { Interval = 1500 };
                 _powerTimer.Tick += delegate { if (Visible) RefreshPowerModes(); };
                 _powerTimer.Start();
@@ -622,7 +653,7 @@ namespace MHelper
                         Text = "",
                         Font = UiFonts.Regular80,
                         ForeColor = TextMuted,
-                        Location = new Point(cpad, S(146)),
+                        Location = new Point(cpad, S(188)),
                         Size = new Size(w - cpad * 2, S(18)),
                         UseMnemonic = false
                     };
@@ -1569,7 +1600,24 @@ namespace MHelper
             else if (state.Different) note = L.T("Windows is using a different mode.");
             else if (state.Configured == WindowsPowerMode.Unknown) note = L.T("Saved mode unavailable.");
             else if (state.Effective == WindowsPowerMode.Unknown) note = L.T("Active mode unavailable.");
-            if (state.EnergySaver == true) note = (note + " " + L.T("Energy saver is on.")).Trim();
+            bool? saver = WindowsSaver.ReadSwitch();
+            string switchText = !saver.HasValue ? "?" : saver.Value ? L.T("On") : L.T("Off");
+            string saverInfo = L.F("Energy saver switch {0}", switchText);
+            bool warn = false;
+            if (!_autoSaver.Enabled) saverInfo = L.T("Requires Windows 11 24H2 or later.");
+            else if (_autoSaver.Checked && WindowsSaver.Error != 0)
+            {
+                saverInfo += " | " + L.F("Switch error {0}", WindowsSaver.Error);
+                warn = true;
+            }
+            else if (_autoSaver.Checked && (!state.OnAc.HasValue || saver != !state.OnAc.Value))
+            {
+                saverInfo += " | " + L.T("Automatic setting unconfirmed.");
+                warn = true;
+            }
+            if (state.EnergySaver == true && saver != true) saverInfo += " | " + L.T("Energy saver is on.");
+            _lblSaver.Text = saverInfo;
+            _lblSaver.ForeColor = warn || (saver == true && state.OnAc == true) ? AccentAmber : TextMuted;
             _lblWindowsModes.Text = note.Length == 0 ? summary : summary + Environment.NewLine + note;
             _lblWindowsModes.ForeColor = note.Length == 0 ? TextPrimary : AccentAmber;
 

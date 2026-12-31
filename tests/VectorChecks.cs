@@ -121,6 +121,27 @@ namespace MHelper
         internal static void Run()
         {
             WindowsModes();
+            bool? previous = null;
+            int sent = 0, calls = 0;
+            Func<int, int> send = delegate(int code) { sent = code; calls++; return code == 2 ? 0 : 5; };
+            WindowsSaver.Transition(false, true, ref previous, send);
+            WindowsSaver.Transition(true, null, ref previous, send);
+            Check(calls == 0 && !previous.HasValue, "disabled or unknown source");
+            Check(WindowsSaver.Transition(true, true, ref previous, send) == 0 && sent == 2 && calls == 1, "AC disables saver");
+            WindowsSaver.Transition(true, true, ref previous, send);
+            WindowsSaver.Transition(true, null, ref previous, send);
+            Check(calls == 1 && previous == true, "same source keeps manual override");
+            Check(WindowsSaver.Transition(true, false, ref previous, send) == 5 && sent == 1 && calls == 2, "DC enables saver and surfaces error");
+            WindowsSaver.Transition(true, false, ref previous, send);
+            Check(calls == 2, "no write loop after error");
+            WindowsSaver.Transition(true, true, ref previous, send);
+            Check(calls == 3 && sent == 2, "charger restored");
+            WindowsSaver.Transition(false, true, ref previous, send);
+            WindowsSaver.Transition(true, true, ref previous, send);
+            Check(calls == 4 && sent == 2, "opt in again");
+            Check(WindowsSaver.Decode(1) == true && WindowsSaver.Decode(2) == false &&
+                WindowsSaver.Decode(0) == null && WindowsSaver.Decode(3) == null, "saver switch readback");
+            Console.WriteLine("PASS Windows energy saver source transitions (simulated)");
             Console.WriteLine("PASS Windows AC/DC selection, effective mode and overrides");
             Intel();
             Console.WriteLine("PASS Intel simulated writes, read-back, locks and rollback");
