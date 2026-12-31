@@ -14,6 +14,7 @@ $watch = Join-Path $PSScriptRoot 'tests\Watch-VectorPower.ps1'
 $regression = Join-Path $PSScriptRoot 'tests\VectorPower.ps1'
 if ($Assembly) { & $regression -Assembly $Assembly } else { & $regression }
 & $watch -SelfTest
+& (Join-Path $PSScriptRoot 'Test-VectorWindowsMode.ps1') -SelfTest
 
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('vector-probe-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $dir

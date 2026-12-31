@@ -28,7 +28,18 @@ The CPU values in mV are offsets. The P0 deltas are offsets in MHz. Neither meas
 
 The highlighted button shows the saved preference for the current power source. If Windows cannot report a preference, the highlight follows the effective mode and the panel flags the missing reading. Refreshing only reads the state. The selector leaves the MSI mode, CPU boost and energy saver alone.
 
-With the charger connected, select Best Performance in the newly built app. Wait for a refresh and compare `Windows preference` with `Power overlay` in the full report. If the first is Performance and the second is Efficiency, check `Energy saver` and Windows power policies. A difference alone cannot identify the cause. The timed CSV includes `WinSource`, `WinSelected`, `WinActive` and `EnergySaver` for comparison across focus changes.
+With the charger connected, select Best Performance in the newly built app. Wait for a refresh and compare `Windows preference` with `Power overlay` in the full report. If the first is Performance and the second is Efficiency, check the separate Energy Saver reading below and Windows power policies. A difference alone cannot identify the cause. The timed CSV includes `WinSource`, `WinSelected`, `WinActive` and `EnergySaver` for comparison across focus changes.
+
+The CSV field `EnergySaver` preserves the old battery saver flag from GetSystemPowerStatus. It cannot rule out every energy saving state on AC.
+
+### Standalone Windows check
+
+Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-VectorWindowsMode.ps1 -Seconds 60` in a normal terminal. This one script needs no other repository files. It samples Windows every half second and prints changes without writing settings or files. Use `-Seconds 0` for one sample. The separate `-SelfTest` uses simulated notifications only.
+
+1. Plug in the charger. Keep the same MSI mode and game state. Start with M-Helper open.
+2. Select Best Performance, wait five seconds, then exit M-Helper from the tray. Check that Helper changes to Off. It detects processes named M-Helper or VectorPower.
+3. In Windows Settings, select Balanced and then Best Performance for plugged-in operation, allowing five seconds per selection. Leave the base plan alone. Compare Selected and Overlay with and without M-Helper.
+4. Optionally repeat during a game and switch focus. Runtime comes from the Windows effective power mode V2 callback, which can report GameMode. Saver uses the separate GUID_ENERGY_SAVER_STATUS notification. A question mark means no usable answer. BatteryFlag is the older battery saver flag. The readings are sequential, so compare stable samples. A mismatch alone does not identify a process or prove throttling.
 
 ## Reproducing a drop
 

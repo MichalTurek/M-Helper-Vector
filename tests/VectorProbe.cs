@@ -131,7 +131,7 @@ namespace MHelper
             Info("Windows preference", ModeName(state.Configured), "Saved for the current power source");
             Info("Power overlay", ModeName(state.Effective), state.Different ?
                 "Windows is using a different mode from the saved preference" : "Effective Windows mode");
-            Info("Energy saver", state.EnergySaver);
+            Info("Battery saver flag", state.EnergySaver, "Legacy SystemStatusFlag. Use Test-VectorWindowsMode.ps1 for Energy Saver status");
         }
 
         private static string ModeName(WindowsPowerMode mode)
